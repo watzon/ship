@@ -70,6 +70,7 @@ type Action struct {
 	IngressConfig     string
 	IngressHosts      []scheduler.Host
 	CaddyImage        string
+	CaddyDockerfile   string
 	CaddyName         string
 	CaddyDataVolume   string
 	CaddyConfigVolume string
@@ -333,13 +334,15 @@ func BuildActions(input PlanInput) ([]Action, error) {
 	}
 	ingressPath := filepath.Join(stateDir, "ingress", input.EnvName+".Caddyfile")
 	caddyfile := ingress.GenerateCaddyfile(input.Config, inputHosts(input.Environment, input.Hosts), placements)
+	caddyImage := ingress.CaddyImage(input.Config)
 	if strings.TrimSpace(caddyfile) != "" {
 		actions = append(actions, Action{
 			Kind:              ActionIngress,
 			IngressPath:       ingressPath,
 			IngressConfig:     caddyfile,
 			IngressHosts:      ingress.HostsFor(input.Config, inputHosts(input.Environment, input.Hosts), placements),
-			CaddyImage:        caddyImage(input.Config),
+			CaddyImage:        caddyImage.Image,
+			CaddyDockerfile:   caddyImage.Dockerfile,
 			CaddyName:         CaddyContainerName(input.Config.Project, input.EnvName),
 			CaddyDataVolume:   caddyDataVolume(input.Config, input.EnvName),
 			CaddyConfigVolume: caddyConfigVolume(input.Config, input.EnvName),
@@ -353,7 +356,7 @@ func BuildActions(input PlanInput) ([]Action, error) {
 			Kind:              ActionIngress,
 			IngressPath:       ingressPath,
 			IngressHosts:      clearIngressHosts(input),
-			CaddyImage:        caddyImage(input.Config),
+			CaddyImage:        caddyImage.Image,
 			CaddyName:         CaddyContainerName(input.Config.Project, input.EnvName),
 			CaddyDataVolume:   caddyDataVolume(input.Config, input.EnvName),
 			CaddyConfigVolume: caddyConfigVolume(input.Config, input.EnvName),
@@ -833,7 +836,11 @@ func applyCaddyContainer(ctx context.Context, host scheduler.Host, action Action
 	if err := ensureNetworkOnce(ctx, client, host, action, ensuredNetworks); err != nil {
 		return err
 	}
-	if err := validateCaddyfile(ctx, client, remotePath, image); err != nil {
+	if err := ensureCaddyImage(ctx, client, host, image, action.CaddyDockerfile); err != nil {
+		return err
+	}
+	envFile := strings.TrimSpace(action.CaddyEnvFile)
+	if err := validateCaddyfile(ctx, client, remotePath, image, envFile); err != nil {
 		return err
 	}
 	args := []string{
@@ -845,7 +852,7 @@ func applyCaddyContainer(ctx context.Context, host scheduler.Host, action Action
 		"-v", dataVolume + ":/data",
 		"-v", configVolume + ":/config",
 	}
-	if envFile := strings.TrimSpace(action.CaddyEnvFile); envFile != "" {
+	if envFile != "" {
 		args = append(args, "--env-file", envFile)
 	}
 	if err := client.Call(ctx, "run_container", agent.RunContainerParams{
@@ -863,14 +870,43 @@ func applyCaddyContainer(ctx context.Context, host scheduler.Host, action Action
 
 const caddyValidateTimeoutSeconds = 30
 const caddyStartupGraceSeconds = 5
+const caddyImageBuildTimeoutSeconds = 15 * 60
 
-func validateCaddyfile(ctx context.Context, client Agent, remotePath, image string) error {
+// ensureCaddyImage builds the DNS-01 Caddy image on the host unless the host
+// already has it. A stock image needs no build: docker run pulls it.
+func ensureCaddyImage(ctx context.Context, client Agent, host scheduler.Host, image, dockerfile string) error {
+	if strings.TrimSpace(dockerfile) == "" {
+		return nil
+	}
+	err := client.Call(ctx, "ensure_image", agent.EnsureImageParams{
+		Image:          image,
+		Dockerfile:     dockerfile,
+		TimeoutSeconds: caddyImageBuildTimeoutSeconds,
+	}, nil)
+	var remote agent.RemoteError
+	if errors.As(err, &remote) && remote.Code == agent.ErrorUnknownMethod {
+		return fmt.Errorf("agent on %s cannot build the Caddy image for dns_challenge; run `ship agent upgrade` for this environment", host.Name)
+	}
+	if err != nil {
+		return fmt.Errorf("ensure caddy image %s on %s: %w", image, host.Name, err)
+	}
+	return nil
+}
+
+// validateCaddyfile runs caddy validate with the same image and environment
+// as the real container: DNS provider modules check their credentials
+// while the config loads.
+func validateCaddyfile(ctx context.Context, client Agent, remotePath, image, envFile string) error {
 	validateName := "ship_caddy_validate_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	args := []string{"-v", remotePath + ":/etc/caddy/Caddyfile:ro"}
+	if envFile != "" {
+		args = append(args, "--env-file", envFile)
+	}
 	return client.Call(ctx, "run_oneoff_container", agent.RunOneOffContainerParams{
 		Name:           validateName,
 		Image:          image,
 		Command:        "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile",
-		Args:           []string{"-v", remotePath + ":/etc/caddy/Caddyfile:ro"},
+		Args:           args,
 		TimeoutSeconds: caddyValidateTimeoutSeconds,
 	}, nil)
 }
@@ -959,13 +995,6 @@ func remoteCaddyfilePath(localPath string) string {
 		name = "Caddyfile"
 	}
 	return filepath.Join(config.RemoteStateDir, "ingress", name)
-}
-
-func caddyImage(cfg *config.Config) string {
-	if cfg != nil && strings.TrimSpace(cfg.Ingress.Caddy.Image) != "" {
-		return cfg.Ingress.Caddy.Image
-	}
-	return config.DefaultCaddyImage
 }
 
 func CaddyContainerName(project, envName string) string {

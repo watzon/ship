@@ -2162,11 +2162,68 @@ type IngressConfig struct {
 }
 
 type CaddyConfig struct {
-	Image        string            `yaml:"image"`
-	Email        string            `yaml:"email"`
-	DataVolume   string            `yaml:"data_volume"`
-	ConfigVolume string            `yaml:"config_volume"`
-	OnDemandTLS  OnDemandTLSConfig `yaml:"on_demand_tls"`
+	Image        string             `yaml:"image"`
+	Email        string             `yaml:"email"`
+	DataVolume   string             `yaml:"data_volume"`
+	ConfigVolume string             `yaml:"config_volume"`
+	OnDemandTLS  OnDemandTLSConfig  `yaml:"on_demand_tls"`
+	DNSChallenge DNSChallengeConfig `yaml:"dns_challenge"`
+}
+
+// DNSChallengeConfig gets certificates for wildcard domains with the ACME
+// DNS-01 challenge. Provider is a caddy-dns module name
+// (github.com/caddy-dns/<provider>). Env maps a variable in Caddy's
+// environment to a Ship secret, written as "secret:<NAME>".
+type DNSChallengeConfig struct {
+	Provider string            `yaml:"provider"`
+	Env      map[string]string `yaml:"env"`
+}
+
+// DNSChallengeSecretPrefix marks a dns_challenge.env value that names a Ship
+// secret.
+const DNSChallengeSecretPrefix = "secret:"
+
+// DNSChallengeEnv is one variable of Caddy's environment for the DNS provider
+// and the Ship secret it is read from.
+type DNSChallengeEnv struct {
+	Key    string
+	Secret string
+}
+
+// SecretEnv returns the provider variables sorted by key. Values that do not
+// name a secret are skipped; validation rejects them.
+func (d DNSChallengeConfig) SecretEnv() []DNSChallengeEnv {
+	out := make([]DNSChallengeEnv, 0, len(d.Env))
+	for key, value := range d.Env {
+		secret, ok := strings.CutPrefix(strings.TrimSpace(value), DNSChallengeSecretPrefix)
+		if !ok || secret == "" {
+			continue
+		}
+		out = append(out, DNSChallengeEnv{Key: key, Secret: secret})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// ActiveDNSChallenge returns the DNS-01 settings when they apply: a provider
+// is set and some service lists a wildcard domain. An environment can
+// inherit dns_challenge without serving wildcards, and then needs neither
+// the provider secrets nor a custom Caddy image.
+func (c *Config) ActiveDNSChallenge() (DNSChallengeConfig, bool) {
+	if c == nil || strings.TrimSpace(c.Ingress.Caddy.DNSChallenge.Provider) == "" {
+		return DNSChallengeConfig{}, false
+	}
+	for _, svc := range c.Services {
+		if svc.Ingress == nil {
+			continue
+		}
+		for _, domain := range svc.Ingress.Domains {
+			if IsWildcardDomain(domain) {
+				return c.Ingress.Caddy.DNSChallenge, true
+			}
+		}
+	}
+	return DNSChallengeConfig{}, false
 }
 
 type OnDemandTLSConfig struct {
@@ -3278,6 +3335,9 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 			errs = append(errs, fmt.Sprintf("%s.%s cannot contain whitespace, newlines, or ':'", label, field))
 		}
 	}
+	if strings.IndexFunc(caddy.Image, unicode.IsSpace) >= 0 {
+		errs = append(errs, fmt.Sprintf("%s.image cannot contain whitespace or newlines", label))
+	}
 	if caddy.Email != "" {
 		if msg := validateCaddyEmail(caddy.Email); msg != "" {
 			errs = append(errs, fmt.Sprintf("%s.email %s", label, msg))
@@ -3292,7 +3352,53 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 	if ask.TokenSecret != "" && !validEnvName(ask.TokenSecret) {
 		errs = append(errs, fmt.Sprintf("%s.on_demand_tls.ask.token_secret %q must be a secret name of letters, digits, and underscores, like SHIP_TLS_ASK_TOKEN", label, ask.TokenSecret))
 	}
+	errs = append(errs, validateDNSChallengeFields(label+".dns_challenge", caddy.DNSChallenge)...)
 	return errs
+}
+
+const maxDNSProviderLength = 64
+
+// validateDNSChallengeFields checks one level of dns_challenge. Rules that
+// need the merged environment are in validateOnDemandTLS.
+func validateDNSChallengeFields(label string, dns DNSChallengeConfig) []string {
+	var errs []string
+	if dns.Provider != "" {
+		if msg := validateDNSProvider(dns.Provider); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s.provider %s", label, msg))
+		}
+	}
+	keys := make([]string, 0, len(dns.Env))
+	for key := range dns.Env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !validEnvName(key) {
+			errs = append(errs, fmt.Sprintf("%s.env key %q must be an environment variable name of letters, digits, and underscores", label, key))
+		}
+		secret, ok := strings.CutPrefix(dns.Env[key], DNSChallengeSecretPrefix)
+		if !ok || !validEnvName(secret) {
+			errs = append(errs, fmt.Sprintf("%s.env.%s must name a Ship secret as secret:<NAME>, like secret:CLOUDFLARE_API_TOKEN; ship.yml never holds the token itself", label, key))
+		}
+	}
+	return errs
+}
+
+// validateDNSProvider accepts a caddy-dns module name. The name goes into a
+// Go module path for xcaddy, a Docker image tag, and the Caddyfile, so only
+// lowercase letters, digits, '-' and '_' are allowed.
+func validateDNSProvider(provider string) string {
+	const want = "must be a caddy-dns module name of lowercase letters, digits, '-' and '_', like cloudflare or route53"
+	if len(provider) > maxDNSProviderLength {
+		return fmt.Sprintf("%q is longer than %d characters", provider, maxDNSProviderLength)
+	}
+	for i, r := range provider {
+		lowerOrDigit := r >= 'a' && r <= 'z' || r >= '0' && r <= '9'
+		if i == 0 && !lowerOrDigit || !lowerOrDigit && r != '-' && r != '_' {
+			return fmt.Sprintf("%q %s", provider, want)
+		}
+	}
+	return ""
 }
 
 // validateAskPath rejects anything that is not a plain absolute URL path,
@@ -3322,6 +3428,11 @@ func validateOnDemandTLS(envName string, cfg *Config, env Environment) []string 
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	dns := cfg.Ingress.Caddy.DNSChallenge
+	dnsProvider := strings.TrimSpace(dns.Provider) != ""
+	if !dnsProvider && len(dns.Env) > 0 {
+		errs = append(errs, fmt.Sprintf("%singress.caddy.dns_challenge.env requires ingress.caddy.dns_challenge.provider", prefix))
+	}
 	var onDemand []string
 	for _, name := range names {
 		ing := cfg.Services[name].Ingress
@@ -3332,8 +3443,17 @@ func validateOnDemandTLS(envName string, cfg *Config, env Environment) []string 
 			continue
 		}
 		for i, domain := range ing.Domains {
-			if IsWildcardDomain(domain) && !ing.OnDemandEnabled() {
-				errs = append(errs, fmt.Sprintf("%sservice %q ingress.domains[%d] wildcard %q requires ingress.on_demand: true on this service", prefix, name, i, domain))
+			if IsWildcardDomain(domain) && !ing.OnDemandEnabled() && !dnsProvider {
+				errs = append(errs, fmt.Sprintf("%sservice %q ingress.domains[%d] wildcard %q requires ingress.on_demand: true on this service or ingress.caddy.dns_challenge", prefix, name, i, domain))
+			}
+		}
+	}
+	_, dnsActive := cfg.ActiveDNSChallenge()
+	if ask, askActive := cfg.ActiveOnDemandTLSAsk(); dnsActive && askActive {
+		askToken := strings.TrimSpace(ask.TokenSecret)
+		for _, env := range dns.SecretEnv() {
+			if env.Key == askToken && env.Secret != askToken {
+				errs = append(errs, fmt.Sprintf("%singress.caddy.dns_challenge.env.%s collides with on_demand_tls.ask.token_secret, which Caddy reads from the variable of the same name", prefix, env.Key))
 			}
 		}
 	}
@@ -4191,6 +4311,20 @@ func mergeIngressConfig(base, override IngressConfig) IngressConfig {
 	}
 	if overrideAsk.TokenSecret != "" {
 		ask.TokenSecret = overrideAsk.TokenSecret
+	}
+	dns, overrideDNS := &out.Caddy.DNSChallenge, override.Caddy.DNSChallenge
+	if overrideDNS.Provider != "" {
+		dns.Provider = overrideDNS.Provider
+	}
+	if len(overrideDNS.Env) > 0 {
+		env := make(map[string]string, len(dns.Env)+len(overrideDNS.Env))
+		for key, value := range dns.Env {
+			env[key] = value
+		}
+		for key, value := range overrideDNS.Env {
+			env[key] = value
+		}
+		dns.Env = env
 	}
 	return out
 }

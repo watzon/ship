@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/watzon/ship/internal/binfmt"
 	"github.com/watzon/ship/internal/config"
@@ -174,6 +175,19 @@ type RunOneOffContainerParams struct {
 	Network        string            `json:"network,omitempty"`
 	NetworkAliases []string          `json:"network_aliases,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+}
+
+// EnsureImageParams asks the agent to build Image from Dockerfile, with an
+// empty build context, unless the host already has an image with that tag.
+type EnsureImageParams struct {
+	Image          string `json:"image"`
+	Dockerfile     string `json:"dockerfile"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+type EnsureImageResult struct {
+	Image string `json:"image"`
+	Built bool   `json:"built"`
 }
 
 type WriteFileParams struct {
@@ -418,6 +432,7 @@ func init() {
 		"accessory_restore":    lockedRPCHandler("accessory_restore", Server.accessoryCommand),
 		"caddy_reload":         lockedRPCHandler("caddy_reload", Server.caddyReload),
 		"docker_inspect":       Server.handleDockerInspect,
+		"ensure_image":         lockedRPCHandler("ensure_image", Server.ensureImage),
 		"ensure_network":       lockedRPCHandler("ensure_network", Server.ensureNetwork),
 		"ensure_volume":        lockedRPCHandler("ensure_volume", Server.ensureVolume),
 		"exec_container":       lockedRPCHandler("exec_container", Server.execContainer),
@@ -737,6 +752,50 @@ func (s Server) runOneOffContainer(ctx context.Context, req Request) Response {
 		return failed
 	}
 	return result(req.ID, CommandResult{Output: trimOutput(out)})
+}
+
+const defaultEnsureImageTimeout = 15 * time.Minute
+
+func (s Server) ensureImage(ctx context.Context, req Request) Response {
+	var p EnsureImageParams
+	if err := decode(req.Params, &p); err != nil {
+		return failure(req.ID, ErrorInvalidParams, err)
+	}
+	if p.Image == "" || strings.HasPrefix(p.Image, "-") || strings.IndexFunc(p.Image, unicode.IsSpace) >= 0 {
+		return failure(req.ID, ErrorInvalidParams, fmt.Errorf("image %q must be a tag without whitespace", p.Image))
+	}
+	if strings.TrimSpace(p.Dockerfile) == "" {
+		return failure(req.ID, ErrorInvalidParams, errors.New("dockerfile is required"))
+	}
+	if _, err := s.command()(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", p.Image); err == nil {
+		return result(req.ID, EnsureImageResult{Image: p.Image})
+	}
+	timeout := defaultEnsureImageTimeout
+	if p.TimeoutSeconds > 0 {
+		timeout = time.Duration(p.TimeoutSeconds) * time.Second
+	}
+	buildCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dir, err := os.MkdirTemp("", "ship-image-build-")
+	if err != nil {
+		return failure(req.ID, ErrorFileOperation, err)
+	}
+	defer os.RemoveAll(dir)
+	dockerfile := filepath.Join(dir, "Dockerfile")
+	if err := os.WriteFile(dockerfile, []byte(p.Dockerfile), 0o600); err != nil {
+		return failure(req.ID, ErrorFileOperation, err)
+	}
+	if _, err := s.command()(buildCtx, "docker", "build", "--tag", p.Image, "--file", dockerfile, dir); err != nil {
+		failed := failure(req.ID, ErrorDocker, fmt.Errorf("build image %q: %w", p.Image, err))
+		var cmdErr *CommandError
+		if errors.As(err, &cmdErr) {
+			if data, marshalErr := json.Marshal(CommandResult{Output: trimOutput(cmdErr.Stdout), Stderr: trimOutput(cmdErr.Stderr), ExitCode: cmdErr.ExitCode}); marshalErr == nil {
+				failed.Result = data
+			}
+		}
+		return failed
+	}
+	return result(req.ID, EnsureImageResult{Image: p.Image, Built: true})
 }
 
 func (s Server) writeFile(req Request) Response {

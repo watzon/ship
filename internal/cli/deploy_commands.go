@@ -1493,7 +1493,11 @@ func printIngressDryRun(w io.Writer, cfg *config.Config, env config.Environment,
 		return nil
 	}
 	fmt.Fprintf(w, "- ingress config %s\n", filepath.Join(stateDir, "ingress", envName+".Caddyfile"))
+	caddyImage := ingress.CaddyImage(cfg)
 	for _, host := range ingress.HostsForEnvironment(cfg, env, placements) {
+		if caddyImage.Dockerfile != "" {
+			fmt.Fprintf(w, "- build caddy image %s on %s if missing (%s with %s)\n", caddyImage.Image, host.Name, caddyImage.BaseImage, caddyImage.Module)
+		}
 		fmt.Fprintf(w, "- reload caddy on %s after validation\n", host.Name)
 	}
 	return nil

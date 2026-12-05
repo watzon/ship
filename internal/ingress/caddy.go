@@ -65,18 +65,32 @@ func proxiedService(cfg *config.Config, name string) bool {
 	return active && od.ask.Service == name
 }
 
+// siteTLS is how a site block gets its certificates.
+type siteTLS int
+
+const (
+	siteTLSDefault siteTLS = iota
+	siteTLSOnDemand
+	siteTLSDNS
+)
+
 type siteBlock struct {
 	service   string
 	addresses []string
-	onDemand  bool
+	tls       siteTLS
 }
 
 // siteBlocks lists public sites in emit order: exact domains, wildcard
 // domains, then the on-demand catch-all. Addresses keep the configured
-// spelling. Wildcard and catch-all sites exist only while on-demand TLS is
-// active.
+// spelling. Wildcard sites exist only while DNS-01 or on-demand TLS is
+// active, and use DNS-01 when both are; the catch-all needs on-demand TLS.
 func siteBlocks(cfg *config.Config) []siteBlock {
 	_, active := onDemandTLS(cfg)
+	_, dnsActive := cfg.ActiveDNSChallenge()
+	wildcardTLS := siteTLSOnDemand
+	if dnsActive {
+		wildcardTLS = siteTLSDNS
+	}
 	var exact, wildcard, catchAll []siteBlock
 	for _, name := range sortedServiceNames(cfg) {
 		ing := cfg.Services[name].Ingress
@@ -96,14 +110,11 @@ func siteBlocks(cfg *config.Config) []siteBlock {
 		if len(exactDomains) > 0 {
 			exact = append(exact, siteBlock{service: name, addresses: exactDomains})
 		}
-		if !active {
-			continue
+		if len(wildcardDomains) > 0 && (active || dnsActive) {
+			wildcard = append(wildcard, siteBlock{service: name, addresses: wildcardDomains, tls: wildcardTLS})
 		}
-		if len(wildcardDomains) > 0 {
-			wildcard = append(wildcard, siteBlock{service: name, addresses: wildcardDomains, onDemand: true})
-		}
-		if ing.OnDemandEnabled() {
-			catchAll = append(catchAll, siteBlock{service: name, addresses: []string{"https://"}, onDemand: true})
+		if active && ing.OnDemandEnabled() {
+			catchAll = append(catchAll, siteBlock{service: name, addresses: []string{"https://"}, tls: siteTLSOnDemand})
 		}
 	}
 	return append(append(exact, wildcard...), catchAll...)
@@ -118,13 +129,19 @@ func sortedServiceNames(cfg *config.Config) []string {
 	return names
 }
 
-// writeSiteHeader opens a public site block: on-demand certificates when
-// needed, and a 404 for the ask path so the internet cannot reach it.
+// writeSiteHeader opens a public site block: on-demand or DNS-01
+// certificates when needed, and a 404 for the ask path so the internet
+// cannot reach it.
 func writeSiteHeader(b *strings.Builder, cfg *config.Config, site siteBlock) {
 	fmt.Fprintf(b, "%s {\n", strings.Join(site.addresses, ", "))
-	if site.onDemand {
+	switch site.tls {
+	case siteTLSOnDemand:
 		b.WriteString("  tls {\n")
 		b.WriteString("    on_demand\n")
+		b.WriteString("  }\n")
+	case siteTLSDNS:
+		b.WriteString("  tls {\n")
+		fmt.Fprintf(b, "    %s\n", dnsDirective(cfg))
 		b.WriteString("  }\n")
 	}
 	if od, active := onDemandTLS(cfg); active {
@@ -132,6 +149,19 @@ func writeSiteHeader(b *strings.Builder, cfg *config.Config, site siteBlock) {
 		fmt.Fprintf(b, "  @ask path %s %s/*\n", askPath, askPath)
 		b.WriteString("  respond @ask 404\n")
 	}
+}
+
+// dnsDirective is the tls "dns" line for the DNS-01 provider. A provider
+// with one variable gets it as the argument, read from Caddy's environment
+// so the secret never appears in the Caddyfile. Other providers read their
+// variables from the environment themselves.
+func dnsDirective(cfg *config.Config) string {
+	dns, _ := cfg.ActiveDNSChallenge()
+	directive := "dns " + dns.Provider
+	if env := dns.SecretEnv(); len(env) == 1 {
+		directive += " {env." + env[0].Key + "}"
+	}
+	return directive
 }
 
 // writeAskSite emits the loopback site that Caddy's on-demand ask URL

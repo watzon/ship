@@ -187,7 +187,12 @@ func RenderScopedForEnv(cfg *config.Config, opts SourceOptions, onlyScopes ...st
 		checksByName[name] = Check{Name: name, Present: true, Digest: Digest(resolved.values[name])}
 	}
 	for scope, scopeNames := range scopes {
-		rendered, err := renderEnvFileFromValues(scopeNames, resolved.values)
+		var rendered RenderedEnvFile
+		if scope == CaddyScope {
+			rendered, err = renderCaddyEnvFile(cfg, resolved.values)
+		} else {
+			rendered, err = renderEnvFileFromValues(scopeNames, resolved.values)
+		}
 		if err != nil {
 			return ScopedRenderedEnvFiles{}, err
 		}
@@ -295,18 +300,49 @@ const CaddyScope = "ingress-caddy"
 // CaddyEnvFilePath returns the remote env file Caddy loads, or "" when Caddy
 // needs no secrets.
 func CaddyEnvFilePath(cfg *config.Config, envName string) string {
-	if caddyAskTokenSecret(cfg) == "" {
+	if len(caddySecretEnv(cfg)) == 0 {
 		return ""
 	}
 	return RemoteEnvFilePath(envName, CaddyScope)
 }
 
-func caddyAskTokenSecret(cfg *config.Config) string {
-	ask, active := cfg.ActiveOnDemandTLSAsk()
-	if !active {
-		return ""
+// caddyEnvVar is a variable in Caddy's env file and the Ship secret it holds.
+type caddyEnvVar struct {
+	key    string
+	secret string
+}
+
+// caddySecretEnv lists the secrets Caddy needs while each feature is active:
+// the on-demand ask token, under its own name, and the DNS-01 provider
+// variables, under the names the provider reads.
+func caddySecretEnv(cfg *config.Config) []caddyEnvVar {
+	var vars []caddyEnvVar
+	if ask, active := cfg.ActiveOnDemandTLSAsk(); active {
+		if token := strings.TrimSpace(ask.TokenSecret); token != "" {
+			vars = append(vars, caddyEnvVar{key: token, secret: token})
+		}
 	}
-	return strings.TrimSpace(ask.TokenSecret)
+	if dns, active := cfg.ActiveDNSChallenge(); active {
+		for _, env := range dns.SecretEnv() {
+			vars = append(vars, caddyEnvVar{key: env.Key, secret: env.Secret})
+		}
+	}
+	return vars
+}
+
+// renderCaddyEnvFile writes each Caddy variable with the value of its Ship
+// secret. Checks and digests are keyed by the variable name.
+func renderCaddyEnvFile(cfg *config.Config, secretValues map[string]string) (RenderedEnvFile, error) {
+	values := map[string]string{}
+	for _, v := range caddySecretEnv(cfg) {
+		values[v.key] = secretValues[v.secret]
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return renderEnvFileFromValues(keys, values)
 }
 
 func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
@@ -332,7 +368,11 @@ func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
 			scopes["accessory-"+accessoryName] = names
 		}
 	}
-	names, err := mergeSecretNames([]string{caddyAskTokenSecret(cfg)})
+	var caddySecrets []string
+	for _, v := range caddySecretEnv(cfg) {
+		caddySecrets = append(caddySecrets, v.secret)
+	}
+	names, err := mergeSecretNames(caddySecrets)
 	if err != nil {
 		return nil, err
 	}
