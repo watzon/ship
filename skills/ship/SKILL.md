@@ -146,6 +146,8 @@ Always prefer `--dry-run` on mutating commands until the user confirms the plan.
 
 Pick **one provider per environment**: cloud provisioner (Hetzner, AWS, …) or inventory provider (manual, terraform, pulumi, ansible, ssh_config).
 
+Apex `A` records need an ingress IP that survives server replacement: pin a Hetzner Primary IP (`provider.hetzner.primary_ipv4`/`primary_ipv6`, plus `primary_ip_pool` when the environment has several hosts), a Vultr `reserved_ipv4`, or an OpenStack `floating_ip.address`. `ship ingress dns ENV` prints the records to add.
+
 ## Command cheat sheet
 
 ### Planning and config
@@ -196,6 +198,7 @@ ship releases ENV [--json]
 ship releases diff ENV --from OLD --to NEW [--json]
 ship lock ENV / ship unlock ENV
 ship maintenance enable|disable|status ENV
+ship ingress dns ENV [--cname-target HOST] [--json]
 ship prune ENV
 ```
 
