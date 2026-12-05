@@ -3,12 +3,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/watzon/ship/internal/ipaddr"
 	"gopkg.in/yaml.v3"
@@ -2796,7 +2798,7 @@ func validateIngressDomainName(domain string) string {
 	if strings.TrimSpace(domain) == "" {
 		return "is required"
 	}
-	if strings.ContainsAny(domain, " \t\r\n") {
+	if strings.IndexFunc(domain, unicode.IsSpace) >= 0 {
 		return "cannot contain whitespace"
 	}
 	if strings.Contains(domain, "://") {
@@ -2808,8 +2810,13 @@ func validateIngressDomainName(domain string) string {
 	if strings.Contains(domain, "*") {
 		return fmt.Sprintf("%q cannot contain a wildcard", domain)
 	}
-	if _, err := netip.ParseAddr(strings.Trim(domain, "[]")); err == nil {
+	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.Trim(domain, "[]"), ".")); err == nil {
 		return fmt.Sprintf("%q cannot be an IP address; use a domain name", domain)
+	}
+	if strings.IndexFunc(domain, func(r rune) bool {
+		return unicode.IsControl(r) || strings.ContainsRune(",{}[]\"'`\\;()<>|&$%^=!@", r)
+	}) >= 0 {
+		return fmt.Sprintf("%q contains characters that are not valid in a domain name", domain)
 	}
 	if strings.Contains(domain, ":") {
 		return fmt.Sprintf("%q cannot contain a port", domain)
@@ -3183,7 +3190,26 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 			errs = append(errs, fmt.Sprintf("%s.%s cannot contain whitespace, newlines, or ':'", label, field))
 		}
 	}
+	if caddy.Email != "" {
+		if msg := validateCaddyEmail(caddy.Email); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s.email %s", label, msg))
+		}
+	}
 	return errs
+}
+
+func validateCaddyEmail(email string) string {
+	const invalid = "must be a bare email address like ops@example.com"
+	for _, r := range email {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("\"'`{}#\\,;<>()[]", r) {
+			return invalid + " without whitespace, quotes, braces, or '#'"
+		}
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email || addr.Name != "" {
+		return invalid
+	}
+	return ""
 }
 
 func validateReleaseCommand(label string, scale int, release ReleaseCommand) []string {

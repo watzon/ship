@@ -43,6 +43,11 @@ func TestValidateIngressDomainNames(t *testing.T) {
 		{"ipv4", "127.0.0.1", "IP address"},
 		{"ipv6", "::1", "IP address"},
 		{"bracketed ipv6", "[::1]", "IP address"},
+		{"ipv4 trailing dot", "127.0.0.1.", "IP address"},
+		{"comma list", "example.com,evil.com", "not valid in a domain name"},
+		{"brackets", "[example.com]", "not valid in a domain name"},
+		{"open brace", "example.com{", "not valid in a domain name"},
+		{"nbsp", "example.com\u00a0", "cannot contain whitespace"},
 		{"leading wildcard", "*.example.com", "wildcard"},
 		{"inner wildcard", "foo.*.com", "wildcard"},
 		{"bare wildcard", "*", "wildcard"},
@@ -155,5 +160,46 @@ func TestValidateIngressDomainsPreserveSpelling(t *testing.T) {
 	ing := cfg.Services["web"].Ingress
 	if ing.Domains[0] != "Example.COM." || ing.Redirects[0].From[0] != "WWW.Example.com" {
 		t.Fatalf("spelling rewritten: %v %v", ing.Domains, ing.Redirects[0].From)
+	}
+}
+
+func TestValidateCaddyEmail(t *testing.T) {
+	tests := []struct {
+		name  string
+		email string
+		want  string
+	}{
+		{"valid", "ops@example.com", ""},
+		{"empty ok", "", ""},
+		{"newline injection", "ops@example.com\n\tadmin off", "bare email"},
+		{"extra token", "ops@example.com extra", "bare email"},
+		{"brace", "ops@example.com}", "bare email"},
+		{"display name", "Ops <ops@example.com>", "bare email"},
+		{"unicode space", "ops@example.com\u00a0", "bare email"},
+		{"hash", "ops@example.com#x", "bare email"},
+		{"no domain", "ops", "bare email"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := map[string]Service{"web": ingressDomainService(&Ingress{Domains: []string{"example.com"}})}
+			root := ingressDomainTestConfig(svc)
+			root.Ingress.Caddy.Email = tt.email
+			env := ingressDomainTestConfig(svc)
+			e := env.Environments["production"]
+			e.Ingress.Caddy.Email = tt.email
+			env.Environments["production"] = e
+			for name, cfg := range map[string]*Config{"root": root, "env": env} {
+				err := cfg.Validate()
+				if tt.want == "" {
+					if err != nil {
+						t.Fatalf("%s: unexpected error: %v", name, err)
+					}
+					continue
+				}
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("%s: error = %v, want substring %q", name, err, tt.want)
+				}
+			}
+		})
 	}
 }

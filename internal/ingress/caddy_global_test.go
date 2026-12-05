@@ -44,7 +44,7 @@ func TestGlobalOptionsBlock(t *testing.T) {
 			if with != block+without {
 				t.Fatalf("with email = %q, want %q", with, block+without)
 			}
-			if !strings.Contains(with, "Example.COM, www.Example.com. {") && !strings.Contains(with, "Example.COM, www.Example.com {") {
+			if !strings.Contains(with, "Example.COM, www.Example.com. {") {
 				t.Fatalf("user spelling not preserved:\n%s", with)
 			}
 		})
