@@ -44,12 +44,11 @@ type onDemandSettings struct {
 // service enables ingress.on_demand and the ask service and path are set, so
 // Ship never emits an on-demand site that Caddy would serve without asking.
 func onDemandTLS(cfg *config.Config) (onDemandSettings, bool) {
-	service := cfg.OnDemandTLSService()
-	ask := cfg.Ingress.Caddy.OnDemandTLS.Ask
-	if service == "" || strings.TrimSpace(ask.Service) == "" || strings.TrimSpace(ask.Path) == "" {
+	ask, active := cfg.ActiveOnDemandTLSAsk()
+	if !active {
 		return onDemandSettings{}, false
 	}
-	return onDemandSettings{service: service, ask: ask}, true
+	return onDemandSettings{service: cfg.OnDemandTLSService(), ask: ask}, true
 }
 
 // proxiedService reports whether Caddy proxies to the service: it has public
@@ -129,7 +128,8 @@ func writeSiteHeader(b *strings.Builder, cfg *config.Config, site siteBlock) {
 		b.WriteString("  }\n")
 	}
 	if od, active := onDemandTLS(cfg); active {
-		fmt.Fprintf(b, "  @ask path %s\n", od.ask.Path)
+		askPath := strings.TrimRight(od.ask.Path, "/")
+		fmt.Fprintf(b, "  @ask path %s %s/*\n", askPath, askPath)
 		b.WriteString("  respond @ask 404\n")
 	}
 }

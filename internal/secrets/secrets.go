@@ -295,10 +295,18 @@ const CaddyScope = "ingress-caddy"
 // CaddyEnvFilePath returns the remote env file Caddy loads, or "" when Caddy
 // needs no secrets.
 func CaddyEnvFilePath(cfg *config.Config, envName string) string {
-	if cfg == nil || strings.TrimSpace(cfg.Ingress.Caddy.OnDemandTLS.Ask.TokenSecret) == "" {
+	if caddyAskTokenSecret(cfg) == "" {
 		return ""
 	}
 	return RemoteEnvFilePath(envName, CaddyScope)
+}
+
+func caddyAskTokenSecret(cfg *config.Config) string {
+	ask, active := cfg.ActiveOnDemandTLSAsk()
+	if !active {
+		return ""
+	}
+	return strings.TrimSpace(ask.TokenSecret)
 }
 
 func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
@@ -324,7 +332,7 @@ func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
 			scopes["accessory-"+accessoryName] = names
 		}
 	}
-	names, err := mergeSecretNames([]string{cfg.Ingress.Caddy.OnDemandTLS.Ask.TokenSecret})
+	names, err := mergeSecretNames([]string{caddyAskTokenSecret(cfg)})
 	if err != nil {
 		return nil, err
 	}

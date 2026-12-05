@@ -85,7 +85,7 @@ const webProxyBody = `  encode zstd gzip
 
 `
 
-const askDeny = "  @ask path /_fletch/tls/ask\n  respond @ask 404\n"
+const askDeny = "  @ask path /_fletch/tls/ask /_fletch/tls/ask/*\n  respond @ask 404\n"
 const onDemandTLSBlock = "  tls {\n    on_demand\n  }\n"
 
 func TestOnDemandCaddyfileGolden(t *testing.T) {
@@ -200,11 +200,20 @@ func TestOnDemandCatchAllOnlyService(t *testing.T) {
 	for _, needle := range []string{
 		"{\n\ton_demand_tls {\n\t\task http://127.0.0.1:5455/ask\n\t}\n}\n\n",
 		"http://127.0.0.1:5455 {\n  bind 127.0.0.1\n  reverse_proxy web:3000 {",
-		"https:// {\n" + onDemandTLSBlock + "  @ask path /ask\n  respond @ask 404\n  encode zstd gzip\n  reverse_proxy web:3000 {",
+		"https:// {\n" + onDemandTLSBlock + "  @ask path /ask /ask/*\n  respond @ask 404\n  encode zstd gzip\n  reverse_proxy web:3000 {",
 	} {
 		if !strings.Contains(file, needle) {
 			t.Fatalf("missing %q:\n%s", needle, file)
 		}
+	}
+}
+
+func TestOnDemandAskMatcherTrimsTrailingSlash(t *testing.T) {
+	cfg := onDemandConfig("")
+	cfg.Ingress.Caddy.OnDemandTLS.Ask.Path = "/_fletch/tls/ask/"
+	file := GenerateCaddyfileFromReplicas(cfg, onDemandReplicas)
+	if !strings.Contains(file, askDeny) {
+		t.Fatalf("missing %q:\n%s", askDeny, file)
 	}
 }
 

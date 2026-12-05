@@ -1,6 +1,8 @@
 package secrets
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,7 +10,8 @@ import (
 )
 
 func caddyScopeConfig(token string) *config.Config {
-	cfg := &config.Config{Services: map[string]config.Service{"web": {Secrets: []string{"WEB_KEY"}}}}
+	on := true
+	cfg := &config.Config{Services: map[string]config.Service{"web": {Secrets: []string{"WEB_KEY"}, Ingress: &config.Ingress{OnDemand: &on}}}}
 	cfg.Ingress.Caddy.OnDemandTLS.Ask = config.OnDemandTLSAsk{Service: "web", Path: "/ask", TokenSecret: token}
 	return cfg
 }
@@ -59,5 +62,91 @@ func TestCaddyEnvFilePath(t *testing.T) {
 	}
 	if got, want := CaddyEnvFilePath(caddyScopeConfig("SHIP_TLS_ASK_TOKEN"), "production"), RemoteEnvFilePath("production", CaddyScope); got != want {
 		t.Fatalf("path = %q, want %q", got, want)
+	}
+}
+
+const inheritedTokenYAML = `project: x
+registry: ghcr.io/acme/x
+
+ingress:
+  caddy:
+    on_demand_tls:
+      ask:
+        service: web
+        path: /_fletch/tls/ask
+        token_secret: SHIP_TLS_ASK_TOKEN
+
+environments:
+  production:
+    provider:
+      hetzner:
+        location: ash
+        server_type: cpx31
+        image: ubuntu-24.04
+        ssh_allowed_cidrs: [0.0.0.0/0]
+    hosts:
+      pools:
+        web:
+          count: 1
+  staging:
+    provider:
+      hetzner:
+        location: ash
+        server_type: cpx31
+        image: ubuntu-24.04
+        ssh_allowed_cidrs: [0.0.0.0/0]
+    hosts:
+      pools:
+        web:
+          count: 1
+    services:
+      web:
+        ingress:
+          on_demand: false
+
+services:
+  web:
+    image:
+      ref: ghcr.io/acme/x:web
+    pool: web
+    scale: 1
+    ports: [8080]
+    ingress:
+      domains: [platform.com]
+      on_demand: true
+`
+
+func TestCaddyScopeSkippedWhenEnvironmentDisablesOnDemand(t *testing.T) {
+	path := filepath.Join(t.TempDir(), config.DefaultConfigFile)
+	if err := os.WriteFile(path, []byte(inheritedTokenYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for envName, wantActive := range map[string]bool{"production": true, "staging": false} {
+		resolved, _, err := cfg.ResolveEnvironment(envName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resolved.Ingress.Caddy.OnDemandTLS.Ask.TokenSecret; got != "SHIP_TLS_ASK_TOKEN" {
+			t.Fatalf("%s token_secret = %q, want it inherited from root", envName, got)
+		}
+		scopes, err := RequiredScopes(resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, hasScope := scopes[CaddyScope]
+		envFile := CaddyEnvFilePath(resolved, envName)
+		if wantActive {
+			if !hasScope || envFile != RemoteEnvFilePath(envName, CaddyScope) {
+				t.Fatalf("%s: scopes = %#v, env file = %q; want the caddy scope", envName, scopes, envFile)
+			}
+			continue
+		}
+		if hasScope || envFile != "" {
+			t.Fatalf("%s disables on_demand: scopes = %#v, env file = %q; want no caddy scope", envName, scopes, envFile)
+		}
 	}
 }

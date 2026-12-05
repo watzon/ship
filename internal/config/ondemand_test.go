@@ -283,6 +283,8 @@ func TestValidateOnDemandAskFields(t *testing.T) {
 	}{
 		{name: "valid", path: "/_fletch/tls/ask", token: "SHIP_TLS_ASK_TOKEN"},
 		{name: "relative path", path: "_fletch/tls/ask", want: "must start with '/'"},
+		{name: "root", path: "/", want: "must name a path below '/'"},
+		{name: "only slashes", path: "//", want: "must name a path below '/'"},
 		{name: "ascii space", path: "/tls ask", want: "plain URL path"},
 		{name: "unicode space", path: "/tls\u00a0ask", want: "plain URL path"},
 		{name: "newline injection", path: "/ask\n}\n:80 {", want: "plain URL path"},

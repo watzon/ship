@@ -2201,6 +2201,21 @@ func (c *Config) OnDemandTLSService() string {
 	return names[0]
 }
 
+// ActiveOnDemandTLSAsk returns the ask settings when on-demand TLS is active:
+// a service enables ingress.on_demand and the ask service and path are set.
+// An environment can inherit ask settings while turning on_demand off, so
+// callers must not treat a configured ask block alone as active.
+func (c *Config) ActiveOnDemandTLSAsk() (OnDemandTLSAsk, bool) {
+	if c == nil || c.OnDemandTLSService() == "" {
+		return OnDemandTLSAsk{}, false
+	}
+	ask := c.Ingress.Caddy.OnDemandTLS.Ask
+	if strings.TrimSpace(ask.Service) == "" || strings.TrimSpace(ask.Path) == "" {
+		return OnDemandTLSAsk{}, false
+	}
+	return ask, true
+}
+
 type Rolling struct {
 	MaxUnavailable        int `yaml:"max_unavailable"`
 	MaxSurge              int `yaml:"max_surge"`
@@ -3285,6 +3300,9 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 func validateAskPath(path string) string {
 	if !strings.HasPrefix(path, "/") {
 		return fmt.Sprintf("%q must start with '/'", path)
+	}
+	if strings.Trim(path, "/") == "" {
+		return fmt.Sprintf("%q must name a path below '/', like /_fletch/tls/ask; Ship returns 404 for the ask path on every public site", path)
 	}
 	for _, r := range path {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("{}\"'`#\\*?", r) {

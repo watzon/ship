@@ -426,7 +426,7 @@ Ship then generates:
 - a global `on_demand_tls { ask http://127.0.0.1:5455/_fletch/tls/ask }` option. Ship never emits the deprecated `interval` and `burst` options; rate limiting belongs in the ask endpoint.
 - a loopback-only site, `http://127.0.0.1:5455`, that load-balances the ask across the `ask.service` replicas. With `token_secret`, it adds an `X-Ship-Ask-Token` header read from Caddy's environment (`{env.SHIP_TLS_ASK_TOKEN}`); the token value never appears in the Caddyfile.
 - one site block for the exact domains, one for the `*.` domains with `tls { on_demand }`, and a catch-all `https://` block with `tls { on_demand }` for every other approved host.
-- `@ask path /_fletch/tls/ask` and `respond @ask 404` in every public site block, so the ask endpoint cannot be reached from the internet.
+- `@ask path /_fletch/tls/ask /_fletch/tls/ask/*` and `respond @ask 404` in every public site block, so the ask endpoint cannot be reached from the internet.
 
 Caddy calls `GET <path>?domain=<host>`. Return 200 to allow a certificate and any other status to refuse it. Check the `X-Ship-Ask-Token` header when you set `token_secret`.
 

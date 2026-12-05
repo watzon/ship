@@ -167,9 +167,11 @@ func TestCaddyOnDemandTLSIntegration(t *testing.T) {
 	})
 
 	t.Run("ask path is not reachable from the public port", func(t *testing.T) {
-		body, status := get(t, httpsAddr, onDemandApprovedHost, onDemandAskPath+"?domain="+onDemandDeniedHost, roots)
-		if status != http.StatusNotFound {
-			t.Fatalf("GET %s = %d %q, want 404", onDemandAskPath, status, body)
+		for _, path := range []string{onDemandAskPath, onDemandAskPath + "/", onDemandAskPath + "/x"} {
+			body, status := get(t, httpsAddr, onDemandApprovedHost, path+"?domain="+onDemandDeniedHost, roots)
+			if status != http.StatusNotFound {
+				t.Fatalf("GET %s = %d %q, want 404", path, status, body)
+			}
 		}
 	})
 }

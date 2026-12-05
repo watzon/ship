@@ -1025,7 +1025,12 @@ func preserveMaintenanceIngress(ctx context.Context, cfg *config.Config, envName
 	if len(targets) == 0 {
 		targets = hosts
 	}
-	caddyfile := ingress.GenerateMaintenanceCaddyfile(cfg, view.Message)
+	placements, err := scheduler.PlaceServicesOnHosts(cfg, hosts)
+	if err != nil {
+		return err
+	}
+	replicas := ingress.ReplicasFromPlacements(cfg, placements, ingress.HostsFor(cfg, hosts, placements))
+	caddyfile := ingress.GenerateMaintenanceCaddyfileFromReplicas(cfg, view.Message, replicas)
 	if strings.TrimSpace(caddyfile) == "" {
 		return nil
 	}
