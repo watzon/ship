@@ -884,12 +884,14 @@ func maintenanceMessage(message string) string {
 }
 
 func maintenanceIngressAction(cfg *config.Config, envName, stateDir, caddyfile string, hosts []scheduler.Host) deployment.Action {
+	caddyImage := ingress.CaddyImage(cfg)
 	return deployment.Action{
 		Kind:              deployment.ActionIngress,
 		IngressPath:       filepath.Join(stateDir, "ingress", envName+".Caddyfile"),
 		IngressConfig:     caddyfile,
 		IngressHosts:      hosts,
-		CaddyImage:        resolvedCaddyImage(cfg),
+		CaddyImage:        caddyImage.Image,
+		CaddyDockerfile:   caddyImage.Dockerfile,
 		CaddyName:         deployment.CaddyContainerName(cfg.Project, envName),
 		CaddyDataVolume:   deployment.CaddyDataVolume(cfg, envName),
 		CaddyConfigVolume: deployment.CaddyConfigVolume(cfg, envName),
@@ -917,13 +919,6 @@ func normalIngressAction(cfg *config.Config, env config.Environment, envName, st
 		return deployment.Action{}, fmt.Errorf("no ingress hosts available for %s", envName)
 	}
 	return maintenanceIngressAction(cfg, envName, stateDir, caddyfile, hosts), nil
-}
-
-func resolvedCaddyImage(cfg *config.Config) string {
-	if cfg != nil && strings.TrimSpace(cfg.Ingress.Caddy.Image) != "" {
-		return cfg.Ingress.Caddy.Image
-	}
-	return config.DefaultCaddyImage
 }
 
 func maintenanceStatePath(stateDir, envName string) string {

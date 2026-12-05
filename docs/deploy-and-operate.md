@@ -115,7 +115,7 @@ services:
           code: 308
 ```
 
-Ingress domains (`services.<service>.ingress.domains` and `ingress.redirects[].from`) must be bare DNS names. Ship rejects URLs with a scheme, ports, paths, queries, fragments, IP addresses, empty DNS labels, and whitespace. Wildcards are rejected too, except one leading `*.` label in `domains` of a service with on-demand TLS (see below); redirects never accept wildcards. A domain may appear only once across all services, proxied domains, and redirect sources; the comparison ignores case and a trailing dot (`Example.COM` and `example.com.` collide). Ship keeps and emits the spelling you configured.
+Ingress domains (`services.<service>.ingress.domains` and `ingress.redirects[].from`) must be bare DNS names. Ship rejects URLs with a scheme, ports, paths, queries, fragments, IP addresses, empty DNS labels, and whitespace. Wildcards are rejected too, except one leading `*.` label in `domains` of a service with on-demand TLS, or in any service when `ingress.caddy.dns_challenge` is set (see below); redirects never accept wildcards. A domain may appear only once across all services, proxied domains, and redirect sources; the comparison ignores case and a trailing dot (`Example.COM` and `example.com.` collide). Ship keeps and emits the spelling you configured.
 
 Redirects preserve the original URI by default, so `/pricing?ref=old` becomes `https://example.com/pricing?ref=old`. Set `preserve_uri: false` for landing-page redirects that should always go to the exact `to` URL.
 
@@ -425,7 +425,7 @@ Ship then generates:
 
 - a global `on_demand_tls { ask http://127.0.0.1:5455/_fletch/tls/ask }` option. Ship never emits the deprecated `interval` and `burst` options; rate limiting belongs in the ask endpoint.
 - a loopback-only site, `http://127.0.0.1:5455`, that load-balances the ask across the `ask.service` replicas. With `token_secret`, it adds an `X-Ship-Ask-Token` header read from Caddy's environment (`{env.SHIP_TLS_ASK_TOKEN}`); the token value never appears in the Caddyfile.
-- one site block for the exact domains, one for the `*.` domains with `tls { on_demand }`, and a catch-all `https://` block with `tls { on_demand }` for every other approved host.
+- one site block for the exact domains, one for the `*.` domains with `tls { on_demand }` (or `tls { dns ... }` with `dns_challenge`), and a catch-all `https://` block with `tls { on_demand }` for every other approved host.
 - `@ask path /_fletch/tls/ask /_fletch/tls/ask/*` and `respond @ask 404` in every public site block, so the ask endpoint cannot be reached from the internet.
 
 Caddy calls `GET <path>?domain=<host>`. Return 200 to allow a certificate and any other status to refuse it. Check the `X-Ship-Ask-Token` header when you set `token_secret`.
@@ -438,10 +438,54 @@ Ship validates on-demand TLS per environment:
 - `ask.service` must exist in the environment and define `ports`. It must be the on-demand service, or run in the same pool with the same scale.
 - `ask.path` must start with `/` and contain no whitespace, control characters, quotes, braces, `#`, `*`, `?`, or `\`. `token_secret` must be a secret name of letters, digits, and underscores.
 - Only one service per environment may set `on_demand: true`.
-- `*.example.com` in `domains` needs `on_demand: true` on that service: exactly one leading `*.` label followed by a domain name, never bare `*`, `*.*.example.com`, `a.*.example.com`, or `*.com`.
+- `*.example.com` in `domains` needs `on_demand: true` on that service or `ingress.caddy.dns_challenge`: exactly one leading `*.` label followed by a domain name, never bare `*`, `*.*.example.com`, `a.*.example.com`, or `*.com`.
 - On-demand TLS needs a single ingress host. With several ingress hosts, each Caddy keeps its own certificates and ACME challenges race between hosts; shared certificate storage is not supported yet, so Ship refuses the config. `ship doctor` describes each environment's on-demand setup.
 
 Environments can override any `on_demand_tls.ask` field, and `services.<name>.ingress.on_demand` accepts an explicit `false` to turn it off in one environment.
+
+**DNS-01 wildcard certificates.**
+
+With `ingress.caddy.dns_challenge`, Caddy gets one wildcard certificate for each `*.` domain through the ACME DNS-01 challenge instead of one on-demand certificate per subdomain. New subdomains are served at once and do not count against Let's Encrypt's per-domain limit. DNS-01 needs a [caddy-dns](https://github.com/caddy-dns) provider module, so Ship builds a Caddy image with it on each ingress host.
+
+```yaml
+ingress:
+  caddy:
+    dns_challenge:
+      provider: cloudflare                       # github.com/caddy-dns/<provider>
+      env:
+        CF_API_TOKEN: secret:CLOUDFLARE_API_TOKEN
+
+services:
+  web:
+    ports: [8080]
+    ingress:
+      domains:
+        - platform.com
+        - "*.platform.com"                       # no on_demand needed
+```
+
+Ship generates `tls { dns cloudflare {env.CF_API_TOKEN} }` in the `*.platform.com` site block. With exactly one `env` entry, Ship passes that variable as the provider's argument. With none or several, such as `route53` with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, it emits `dns <provider>`, and the module reads its own variables from the environment; the provider's README names them.
+
+- `provider` is the module name: lowercase letters, digits, `-`, and `_`.
+- Each `env` key is a variable name in Caddy's container. Each value must name a Ship secret as `secret:<NAME>`; Ship rejects plaintext tokens in `ship.yml`. The key and the secret name may differ: above, Caddy sees `CF_API_TOKEN` holding the value of the `CLOUDFLARE_API_TOKEN` secret.
+- Ship resolves these secrets from the same sources as the ask token, so deploys fail when one is missing. It writes them, with the ask token when on-demand TLS is on, to the 0600 `ingress-caddy` env file on the ingress hosts, and passes that file with `--env-file` to both `caddy validate` and the Caddy container: DNS modules check their credentials while the config loads. Release digests list them by the Caddy variable name, such as `ingress-caddy:CF_API_TOKEN`.
+- `dns_challenge` is active only in an environment that has at least one `*.` domain. An environment that inherits it without wildcards needs no provider secrets and runs the stock image.
+- Environments override `provider` and merge `env` by key.
+- An `env` key equal to `on_demand_tls.ask.token_secret` must map to that same secret, since both are read from one variable.
+
+Before it validates the Caddyfile, Ship asks each ingress host's agent for `ship-caddy-dns:<provider>-<hash>`. The hash is the first 12 hex digits of the SHA-256 of the build's Dockerfile:
+
+```dockerfile
+FROM caddy:2-builder AS builder
+RUN xcaddy build --with github.com/caddy-dns/cloudflare
+
+FROM caddy:2
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+```
+
+The final stage is `ingress.caddy.image`. Official version tags get the matching builder: `caddy:2.8.4` builds with `caddy:2.8.4-builder` and `caddy:2.8.4-alpine` with `caddy:2.8.4-builder-alpine`. Other images, digests, and tags like `latest` build with `caddy:2-builder`, so the Caddy binary comes from that builder. When the tag is missing, the agent runs `docker build` on the host, which needs outbound access to Docker Hub and the Go module proxy. When the tag is present, the host reuses it. The tag changes only when the base image, builder, or provider changes, so a floating tag such as `caddy:2` is not rebuilt when upstream moves, and the module stays at the version that was current at the first build. To pick up a newer Caddy or module, pin a new image tag or remove the cached tag on the host with `docker image rm`. `ship deploy` lists a `caddy-image` step in its plan, and `--dry-run` prints which hosts would build. Agents older than this release cannot build the image; the deploy stops and asks for `ship agent upgrade ENV`.
+
+DNS-01 and on-demand TLS can be combined. Wildcard blocks then use `tls { dns ... }`, the `https://` catch-all keeps `tls { on_demand }` for customer domains, and every public block still returns 404 for the ask path.
 
 `ship releases ENV` shows local release history newest-first, including current and rollback-target markers, release status, image digests, and config hashes. Current release pointers are tracked per environment, so staging deploys cannot disturb production rollback state. Use `--json` for automation or incident timelines. `ship releases diff ENV --from OLD --to NEW` compares two release records across config hash, service image digests, and secret digest names without exposing secret values; use `--json` for deployment review gates.
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/watzon/ship/internal/config"
+	"github.com/watzon/ship/internal/ingress"
 	"github.com/watzon/ship/internal/ipaddr"
 	"github.com/watzon/ship/internal/provider"
 	"github.com/watzon/ship/internal/scheduler"
@@ -113,6 +114,9 @@ func DeploymentPlan(cfg *config.Config, envName string) (Plan, error) {
 			Target:  fmt.Sprintf("%s.%d", placement.Service, placement.Replica),
 			Details: fmt.Sprintf("on %s", placement.Host.Name),
 		})
+	}
+	if caddyImage := ingress.CaddyImage(cfg); caddyImage.Dockerfile != "" {
+		plan.Actions = append(plan.Actions, Action{Kind: "caddy-image", Target: "caddy", Details: fmt.Sprintf("%s: build %s with %s on ingress hosts that lack it", caddyImage.Image, caddyImage.BaseImage, caddyImage.Module)})
 	}
 	for _, name := range serviceNames {
 		svc := cfg.Services[name]

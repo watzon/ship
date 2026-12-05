@@ -13,6 +13,7 @@ This repository contains the `ship` Go CLI. The entry point is `cmd/ship/main.go
 - `SHIP_LOCAL_REGISTRY_INTEGRATION=1 go test ./internal/docker -run TestLocalRegistryIntegrationBuildPushResolvePull -count=1` runs the optional Docker registry integration test.
 - `go test ./internal/ingress -run TestGeneratedCaddyfileValidatesWithCaddyBinary -count=1` validates generated Caddy config when `caddy` is installed.
 - `SHIP_CADDY_ONDEMAND_INTEGRATION=1 go test ./internal/ingress -run TestCaddyOnDemandTLSIntegration -count=1 -v` runs the optional Docker on-demand TLS test against Pebble.
+- `SHIP_CADDY_DNS_BUILD_INTEGRATION=1 go test ./internal/ingress -run TestCaddyDNSImageBuildIntegration -count=1 -v` builds the optional `caddy-dns/cloudflare` Caddy image with Docker and validates a generated DNS-01 Caddyfile in it.
 
 Live Hetzner gates are skipped by default. See `docs/development.md` before running any command with `SHIP_LIVE_HETZNER` or `SHIP_LIVE_HETZNER_DESTRUCTIVE`.
 
