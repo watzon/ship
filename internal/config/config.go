@@ -3,11 +3,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/mail"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/watzon/ship/internal/ipaddr"
 	"gopkg.in/yaml.v3"
@@ -2600,7 +2603,7 @@ func totalServiceCount(c *Config) int {
 }
 
 func validateServices(prefix string, services map[string]Service) []string {
-	var errs []string
+	errs := validateIngressDuplicates(prefix, services)
 	for name, svc := range services {
 		label := prefix + fmt.Sprintf("service %q", name)
 		errs = append(errs, validateSecretNames(label, svc.Secrets)...)
@@ -2770,7 +2773,6 @@ func validateServices(prefix string, services map[string]Service) []string {
 		if svc.Ingress != nil {
 			errs = append(errs, validateIngressDomains(label+" ingress.domains", svc.Ingress.Domains)...)
 			errs = append(errs, validateIngressRedirects(label+" ingress.redirects", svc.Ingress.Redirects)...)
-			errs = append(errs, validateIngressDomainConflicts(label+" ingress", *svc.Ingress)...)
 			errs = append(errs, validateIngressHealth(label+" ingress.health", svc.Ingress.Health)...)
 			if svc.Ingress.Health.Enabled != nil && *svc.Ingress.Health.Enabled && strings.TrimSpace(svc.Ingress.Health.Path) == "" && strings.TrimSpace(svc.Health.HTTP) == "" {
 				errs = append(errs, fmt.Sprintf("%s ingress.health.path or health.http is required when ingress.health.enabled is true", label))
@@ -2783,16 +2785,54 @@ func validateServices(prefix string, services map[string]Service) []string {
 func validateIngressDomains(label string, domains []string) []string {
 	var errs []string
 	for i, domain := range domains {
-		domainLabel := fmt.Sprintf("%s[%d]", label, i)
-		if strings.TrimSpace(domain) == "" {
-			errs = append(errs, fmt.Sprintf("%s is required", domainLabel))
-			continue
-		}
-		if strings.ContainsAny(domain, " \t\r\n") {
-			errs = append(errs, fmt.Sprintf("%s cannot contain whitespace", domainLabel))
+		if msg := validateIngressDomainName(domain); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s[%d] %s", label, i, msg))
 		}
 	}
 	return errs
+}
+
+// validateIngressDomainName returns a problem description for a domain that
+// Caddy cannot serve as a plain site address, or "" when it is acceptable.
+func validateIngressDomainName(domain string) string {
+	if strings.TrimSpace(domain) == "" {
+		return "is required"
+	}
+	if strings.IndexFunc(domain, unicode.IsSpace) >= 0 {
+		return "cannot contain whitespace"
+	}
+	if strings.Contains(domain, "://") {
+		return fmt.Sprintf("%q must be a bare domain name, not a URL with a scheme", domain)
+	}
+	if strings.ContainsAny(domain, "/?#") {
+		return fmt.Sprintf("%q cannot contain a path, query, or fragment", domain)
+	}
+	if strings.Contains(domain, "*") {
+		return fmt.Sprintf("%q cannot contain a wildcard", domain)
+	}
+	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.Trim(domain, "[]"), ".")); err == nil {
+		return fmt.Sprintf("%q cannot be an IP address; use a domain name", domain)
+	}
+	if strings.IndexFunc(domain, func(r rune) bool {
+		return unicode.IsControl(r) || strings.ContainsRune(",{}[]\"'`\\;()<>|&$%^=!@", r)
+	}) >= 0 {
+		return fmt.Sprintf("%q contains characters that are not valid in a domain name", domain)
+	}
+	if strings.Contains(domain, ":") {
+		return fmt.Sprintf("%q cannot contain a port", domain)
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(domain, "."), ".") {
+		if label == "" {
+			return fmt.Sprintf("%q cannot contain an empty DNS label", domain)
+		}
+	}
+	return ""
+}
+
+// canonicalIngressDomain is for comparison only; the configured spelling is
+// what Ship stores and emits.
+func canonicalIngressDomain(domain string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 }
 
 func validateIngressRedirects(label string, redirects []IngressRedirect) []string {
@@ -2804,12 +2844,8 @@ func validateIngressRedirects(label string, redirects []IngressRedirect) []strin
 		}
 		for j, domain := range redirect.From {
 			domainLabel := fmt.Sprintf("%s.from[%d]", redirectLabel, j)
-			if strings.TrimSpace(domain) == "" {
-				errs = append(errs, fmt.Sprintf("%s is required", domainLabel))
-				continue
-			}
-			if strings.ContainsAny(domain, " \t\r\n") {
-				errs = append(errs, fmt.Sprintf("%s cannot contain whitespace", domainLabel))
+			if msg := validateIngressDomainName(domain); msg != "" {
+				errs = append(errs, fmt.Sprintf("%s %s", domainLabel, msg))
 			}
 		}
 		target := strings.TrimSpace(redirect.To)
@@ -2830,23 +2866,48 @@ func validateIngressRedirects(label string, redirects []IngressRedirect) []strin
 	return errs
 }
 
-func validateIngressDomainConflicts(label string, ingress Ingress) []string {
-	proxied := map[string]bool{}
-	for _, domain := range ingress.Domains {
-		domain = strings.TrimSpace(domain)
-		if domain != "" {
-			proxied[domain] = true
-		}
+// validateIngressDuplicates reports every proxied or redirected domain that
+// is claimed more than once, within or across services, ignoring case and a
+// trailing dot.
+func validateIngressDuplicates(prefix string, services map[string]Service) []string {
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
 	}
-	if len(proxied) == 0 {
-		return nil
+	sort.Strings(names)
+	type claimant struct {
+		where   string
+		proxied bool
 	}
+	seen := map[string]claimant{}
 	var errs []string
-	for i, redirect := range ingress.Redirects {
-		for j, domain := range redirect.From {
-			domain = strings.TrimSpace(domain)
-			if proxied[domain] {
-				errs = append(errs, fmt.Sprintf("%s.redirects[%d].from[%d] conflicts with proxied domain %q", label, i, j, domain))
+	claim := func(domain, where string, proxied bool) {
+		if validateIngressDomainName(domain) != "" {
+			return
+		}
+		key := canonicalIngressDomain(domain)
+		first, ok := seen[key]
+		if !ok {
+			seen[key] = claimant{where: where, proxied: proxied}
+			return
+		}
+		if first.proxied && !proxied {
+			errs = append(errs, fmt.Sprintf("%s%s conflicts with proxied domain %q (%s)", prefix, where, domain, first.where))
+			return
+		}
+		errs = append(errs, fmt.Sprintf("%s%s duplicates domain %q (%s)", prefix, where, domain, first.where))
+	}
+	for _, name := range names {
+		svc := services[name]
+		if svc.Ingress == nil {
+			continue
+		}
+		for i, domain := range svc.Ingress.Domains {
+			claim(domain, fmt.Sprintf("service %q ingress.domains[%d]", name, i), true)
+		}
+		for i, redirect := range svc.Ingress.Redirects {
+			for j, domain := range redirect.From {
+				claim(domain, fmt.Sprintf("service %q ingress.redirects[%d].from[%d]", name, i, j), false)
 			}
 		}
 	}
@@ -3129,7 +3190,26 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 			errs = append(errs, fmt.Sprintf("%s.%s cannot contain whitespace, newlines, or ':'", label, field))
 		}
 	}
+	if caddy.Email != "" {
+		if msg := validateCaddyEmail(caddy.Email); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s.email %s", label, msg))
+		}
+	}
 	return errs
+}
+
+func validateCaddyEmail(email string) string {
+	const invalid = "must be a bare email address like ops@example.com"
+	for _, r := range email {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("\"'`{}#\\,;<>()[]", r) {
+			return invalid + " without whitespace, quotes, braces, or '#'"
+		}
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email || addr.Name != "" {
+		return invalid
+	}
+	return ""
 }
 
 func validateReleaseCommand(label string, scale int, release ReleaseCommand) []string {

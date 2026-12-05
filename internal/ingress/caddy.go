@@ -160,15 +160,34 @@ func GenerateCaddyfileFromReplicas(cfg *config.Config, replicas []Replica) strin
 		b.WriteString("  }\n")
 		b.WriteString("}\n\n")
 	}
-	if b.Len() == 0 {
-		writeRedirects(&b, cfg)
-		if b.Len() == 0 {
-			return ""
-		}
-		return strings.TrimSpace(b.String()) + "\n"
-	}
 	writeRedirects(&b, cfg)
-	return strings.TrimSpace(b.String()) + "\n"
+	return withGlobalOptions(cfg, b.String())
+}
+
+// writeGlobalOptions emits Caddy's global options block, or nothing when no
+// global option is configured.
+func writeGlobalOptions(b *strings.Builder, cfg *config.Config) {
+	email := strings.TrimSpace(cfg.Ingress.Caddy.Email)
+	if email == "" {
+		return
+	}
+	b.WriteString("{\n")
+	fmt.Fprintf(b, "\temail %s\n", email)
+	b.WriteString("}\n\n")
+}
+
+// withGlobalOptions prefixes the site blocks in body with the global options
+// block. A Caddyfile without site blocks is empty.
+func withGlobalOptions(cfg *config.Config, body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	var b strings.Builder
+	writeGlobalOptions(&b, cfg)
+	b.WriteString(body)
+	b.WriteString("\n")
+	return b.String()
 }
 
 func writeRedirects(b *strings.Builder, cfg *config.Config) {
@@ -336,10 +355,7 @@ func GenerateMaintenanceCaddyfile(cfg *config.Config, message string) string {
 		fmt.Fprintf(&b, "  respond %q 503\n", message)
 		b.WriteString("}\n\n")
 	}
-	if b.Len() == 0 {
-		return ""
-	}
-	return strings.TrimSpace(b.String()) + "\n"
+	return withGlobalOptions(cfg, b.String())
 }
 
 func HostsForEnvironment(cfg *config.Config, env config.Environment, placements []scheduler.Placement) []scheduler.Host {
