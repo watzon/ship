@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -125,6 +126,12 @@ type HetznerConfig struct {
 	Firewall        HetznerFirewallConfig `yaml:"firewall"`
 	SSHAllowedCIDRs []string              `yaml:"ssh_allowed_cidrs"`
 	SSHFirewall     string                `yaml:"ssh_firewall"`
+	// PrimaryIPv4 and PrimaryIPv6 name existing Hetzner Primary IPs, by
+	// numeric ID, name, or address, that Ship attaches to the server it
+	// creates for PrimaryIPPool, so the address survives reprovisioning.
+	PrimaryIPv4   string `yaml:"primary_ipv4"`
+	PrimaryIPv6   string `yaml:"primary_ipv6"`
+	PrimaryIPPool string `yaml:"primary_ip_pool"`
 }
 
 type HetznerNetworkConfig struct {
@@ -1483,6 +1490,16 @@ func (h HetznerConfig) EffectiveSSHFirewall() string {
 	return value
 }
 
+// PrimaryIPAppliesTo reports whether servers in pool get the pinned Primary
+// IPs. Without primary_ip_pool, validation allows a pin only when the
+// environment has a single host, so it applies to every pool.
+func (h HetznerConfig) PrimaryIPAppliesTo(pool string) bool {
+	if h.PrimaryIPv4 == "" && h.PrimaryIPv6 == "" {
+		return false
+	}
+	return h.PrimaryIPPool == "" || h.PrimaryIPPool == pool
+}
+
 func (v VultrConfig) EffectiveSSHFirewall() string {
 	value := strings.TrimSpace(v.SSHFirewall)
 	if value == "" {
@@ -2678,6 +2695,9 @@ func (c *Config) Validate() error {
 			errs = append(errs, validateCustomHostLabels(fmt.Sprintf("environment %q pool %q labels", envName, poolName), pool.Labels)...)
 		}
 		errs = append(errs, validateHostPins(envName, env.Hosts.Pools)...)
+		if env.Provider.Hetzner != nil {
+			errs = append(errs, validateHetznerPrimaryIPs(envName, *env.Provider.Hetzner, env.Hosts.Pools)...)
+		}
 	}
 	errs = append(errs, validateServices("", c.Services)...)
 	errs = append(errs, validateAccessories("", c.Accessories)...)
@@ -4569,6 +4589,89 @@ func validateHostPins(envName string, pools map[string]Pool) []string {
 		}
 	}
 	return errs
+}
+
+// validateHetznerPrimaryIPs checks the Primary IP references and that each
+// pinned address can go to exactly one server: Hetzner assigns a Primary IP to
+// one server at a time.
+func validateHetznerPrimaryIPs(envName string, h HetznerConfig, pools map[string]Pool) []string {
+	scope := fmt.Sprintf("environment %q provider.hetzner", envName)
+	var errs []string
+	if msg := validateHetznerPrimaryIPRef(h.PrimaryIPv4, false); msg != "" {
+		errs = append(errs, fmt.Sprintf("%s.primary_ipv4 %q %s", scope, h.PrimaryIPv4, msg))
+	}
+	if msg := validateHetznerPrimaryIPRef(h.PrimaryIPv6, true); msg != "" {
+		errs = append(errs, fmt.Sprintf("%s.primary_ipv6 %q %s", scope, h.PrimaryIPv6, msg))
+	}
+	if h.PrimaryIPv4 == "" && h.PrimaryIPv6 == "" {
+		if h.PrimaryIPPool != "" {
+			errs = append(errs, scope+".primary_ip_pool requires primary_ipv4 or primary_ipv6")
+		}
+		return errs
+	}
+	if h.PrimaryIPPool != "" {
+		pool, ok := pools[h.PrimaryIPPool]
+		if !ok {
+			return append(errs, fmt.Sprintf("%s.primary_ip_pool %q does not name a pool in hosts.pools", scope, h.PrimaryIPPool))
+		}
+		if n := len(pool.HostNames(h.PrimaryIPPool)); n != 1 {
+			errs = append(errs, fmt.Sprintf("%s.primary_ip_pool %q has %d hosts; a Primary IP is assigned to one server, so the pool must have exactly one host", scope, h.PrimaryIPPool, n))
+		}
+		return errs
+	}
+	names := map[string]struct{}{}
+	for poolName, pool := range pools {
+		for _, name := range pool.HostNames(poolName) {
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) != 1 {
+		errs = append(errs, fmt.Sprintf("%s pins a Primary IP, which is assigned to one server, but the environment has %d hosts; set primary_ip_pool to a pool with exactly one host", scope, len(names)))
+	}
+	return errs
+}
+
+// validateHetznerPrimaryIPRef checks a Primary IP reference: a numeric ID, an
+// address of the right family (an IPv6 /64 network is accepted too), or a
+// name. It returns "" when the reference is valid or empty.
+func validateHetznerPrimaryIPRef(ref string, ipv6 bool) string {
+	if ref == "" {
+		return ""
+	}
+	if strings.TrimSpace(ref) == "" || strings.ContainsAny(ref, " \t\r\n") {
+		return "cannot contain whitespace"
+	}
+	family := "IPv4"
+	if ipv6 {
+		family = "IPv6"
+	}
+	if strings.Trim(ref, "0123456789") == "" {
+		if id, err := strconv.ParseInt(ref, 10, 64); err != nil || id <= 0 {
+			return "must be a positive Primary IP ID, a name, or an " + family + " address"
+		}
+		return ""
+	}
+	if addr, ok := ipaddr.Parse(ref); ok {
+		if addr.Zone() != "" || addr.Is4() == ipv6 {
+			return "must be an " + family + " address"
+		}
+		return ""
+	}
+	if prefix, err := netip.ParsePrefix(ref); err == nil {
+		if !ipv6 || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+			return "must be an " + family + " address, not a network"
+		}
+		return ""
+	}
+	if strings.ContainsAny(ref, ":/") || strings.Trim(ref, "0123456789.") == "" {
+		return "is not a valid " + family + " address"
+	}
+	for _, r := range ref {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return "must be a Primary IP ID, a name of letters, digits, '.', '-', or '_', or an " + family + " address"
+		}
+	}
+	return ""
 }
 
 func validateSSHConfig(scope string, ssh SSHConfig) []string {

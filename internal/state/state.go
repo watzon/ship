@@ -46,6 +46,7 @@ type HostFact struct {
 	SSHOptions     map[string]string `json:"ssh_options,omitempty"`
 	IPv4           string            `json:"ipv4,omitempty"`
 	PublicAddress  string            `json:"public_address,omitempty"`
+	IPv6           string            `json:"ipv6,omitempty"` // provider spelling; may be a network such as 2001:db8::/64
 	Provider       string            `json:"provider,omitempty"`
 	ProviderID     string            `json:"provider_id,omitempty"`
 	// ProviderName is the provider-level server name when it differs from the

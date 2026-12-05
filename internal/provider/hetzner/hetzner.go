@@ -61,11 +61,35 @@ type Firewall struct {
 
 type PublicNet struct {
 	IPv4      PublicIPv4       `json:"ipv4"`
+	IPv6      PublicIPv6       `json:"ipv6"`
 	Firewalls []ServerFirewall `json:"firewalls"`
 }
 
 type PublicIPv4 struct {
+	ID int64  `json:"id,omitempty"`
 	IP string `json:"ip"`
+}
+
+// PublicIPv6 is the server's IPv6 network, such as "2001:db8:1:2::/64".
+type PublicIPv6 struct {
+	ID int64  `json:"id,omitempty"`
+	IP string `json:"ip"`
+}
+
+// PrimaryIP is a Hetzner Primary IP. IP is an address for type "ipv4" and a
+// /64 network for type "ipv6".
+type PrimaryIP struct {
+	ID         int64             `json:"id"`
+	Name       string            `json:"name"`
+	IP         string            `json:"ip"`
+	Type       string            `json:"type"`
+	AssigneeID *int64            `json:"assignee_id"`
+	AutoDelete bool              `json:"auto_delete"`
+	Location   PrimaryIPLocation `json:"location"`
+}
+
+type PrimaryIPLocation struct {
+	Name string `json:"name"`
 }
 
 type PrivateNet struct {
@@ -165,10 +189,15 @@ func (c Client) Reconcile(ctx context.Context, project, environment string, env 
 	if err := provider.PreflightHosts(ctx, c, project, environment, desired); err != nil {
 		return provider.ReconcileResult{}, err
 	}
+	pins, err := c.preparePrimaryIPs(ctx, project, environment, *env.Provider.Hetzner, desired)
+	if err != nil {
+		return provider.ReconcileResult{}, err
+	}
 	backend, err := c.reconcileBackendFor(ctx, project, environment, env)
 	if err != nil {
 		return provider.ReconcileResult{}, err
 	}
+	backend.primaryIPs = pins
 	result, err = provider.ReconcileHosts(ctx, project, environment, desired, backend)
 	if err != nil {
 		return provider.ReconcileResult{}, err
@@ -204,6 +233,7 @@ func (c Client) reconcileBackendFor(ctx context.Context, project, environment st
 		sshKeys:    env.Provider.Hetzner.SSHKeys,
 		networkID:  networkID,
 		firewallID: firewallID,
+		hetzner:    *env.Provider.Hetzner,
 	}, nil
 }
 
@@ -213,10 +243,23 @@ func (c Client) CreateHost(ctx context.Context, project, environment string, env
 	if env.Provider.Hetzner == nil {
 		return provider.Host{}, fmt.Errorf("environment %q must define provider.hetzner", environment)
 	}
+	pins, err := c.resolvePrimaryIPs(ctx, *env.Provider.Hetzner)
+	if err != nil {
+		return provider.Host{}, err
+	}
+	if env.Provider.Hetzner.PrimaryIPAppliesTo(plan.Pool) {
+		if err := checkPrimaryIPs(pins, plan, 0); err != nil {
+			return provider.Host{}, err
+		}
+		if err := c.keepPrimaryIPs(ctx, pins); err != nil {
+			return provider.Host{}, err
+		}
+	}
 	backend, err := c.reconcileBackendFor(ctx, project, environment, env)
 	if err != nil {
 		return provider.Host{}, err
 	}
+	backend.primaryIPs = pins
 	return backend.Create(ctx, plan)
 }
 
@@ -227,6 +270,8 @@ type reconcileBackend struct {
 	sshKeys    []string
 	networkID  int64
 	firewallID int64
+	hetzner    config.HetznerConfig
+	primaryIPs []pinnedPrimaryIP
 }
 
 func (b reconcileBackend) List(ctx context.Context, project, environment string) ([]provider.Host, error) {
@@ -234,11 +279,21 @@ func (b reconcileBackend) List(ctx context.Context, project, environment string)
 }
 
 func (b reconcileBackend) Create(ctx context.Context, plan provider.HostPlan) (provider.Host, error) {
-	server, err := b.client.CreateServer(ctx, plan, createServerOptions{
+	opts := createServerOptions{
 		SSHKeys:    b.sshKeys,
 		NetworkID:  b.networkID,
 		FirewallID: b.firewallID,
-	})
+	}
+	if b.hetzner.PrimaryIPAppliesTo(plan.Pool) {
+		for _, pin := range b.primaryIPs {
+			if pin.ip.Type == primaryIPTypeIPv6 {
+				opts.PrimaryIPv6ID = pin.ip.ID
+			} else {
+				opts.PrimaryIPv4ID = pin.ip.ID
+			}
+		}
+	}
+	server, err := b.client.CreateServer(ctx, plan, opts)
 	if err != nil {
 		return provider.Host{}, err
 	}
@@ -293,9 +348,11 @@ func (c Client) ListServers(ctx context.Context, project, environment string) ([
 }
 
 type createServerOptions struct {
-	SSHKeys    []string
-	NetworkID  int64
-	FirewallID int64
+	SSHKeys       []string
+	NetworkID     int64
+	FirewallID    int64
+	PrimaryIPv4ID int64
+	PrimaryIPv6ID int64
 }
 
 func (c Client) CreateServer(ctx context.Context, plan provider.HostPlan, opts createServerOptions) (Server, error) {
@@ -321,6 +378,16 @@ func (c Client) CreateServer(ctx context.Context, plan provider.HostPlan, opts c
 	}
 	if opts.FirewallID != 0 {
 		body["firewalls"] = []map[string]int64{{"firewall": opts.FirewallID}}
+	}
+	if opts.PrimaryIPv4ID != 0 || opts.PrimaryIPv6ID != 0 {
+		publicNet := map[string]any{"enable_ipv4": true, "enable_ipv6": true}
+		if opts.PrimaryIPv4ID != 0 {
+			publicNet["ipv4"] = opts.PrimaryIPv4ID
+		}
+		if opts.PrimaryIPv6ID != 0 {
+			publicNet["ipv6"] = opts.PrimaryIPv6ID
+		}
+		body["public_net"] = publicNet
 	}
 	if c.DryRun {
 		return Server{Name: plan.Name, Labels: labels}, nil
@@ -701,6 +768,7 @@ func hostFromServer(server Server) provider.Host {
 		Name:          server.Name,
 		Pool:          server.Labels[LabelPool],
 		PublicAddress: server.IPv4(),
+		IPv6:          server.PublicNet.IPv6.IP,
 		Labels:        server.Labels,
 		NetworkIDs:    networkIDs(server),
 		FirewallIDs:   firewallIDs(server),
@@ -780,4 +848,17 @@ type listFirewallsResponse struct {
 
 type createFirewallResponse struct {
 	Firewall Firewall `json:"firewall"`
+}
+
+type listPrimaryIPsResponse struct {
+	PrimaryIPs []PrimaryIP `json:"primary_ips"`
+	Meta       struct {
+		Pagination struct {
+			NextPage *int `json:"next_page"`
+		} `json:"pagination"`
+	} `json:"meta"`
+}
+
+type primaryIPResponse struct {
+	PrimaryIP PrimaryIP `json:"primary_ip"`
 }

@@ -157,6 +157,16 @@ func TestHostFactsFromReconcileMatchesReplacementByLabel(t *testing.T) {
 	}
 }
 
+func TestHostFactsFromReconcileKeepsProviderIPv6Spelling(t *testing.T) {
+	facts := hostFactsFromReconcile("hetzner", providerpkg.ReconcileResult{
+		Desired: []providerpkg.HostPlan{{Name: "web-1", Pool: "web", User: "root"}},
+		Created: []providerpkg.Host{{ID: "100", Name: "web-1", PublicAddress: "203.0.113.50", IPv6: "2001:DB8:0:1::/64"}},
+	})
+	if len(facts) != 1 || facts[0].IPv6 != "2001:DB8:0:1::/64" || facts[0].IPv4 != "203.0.113.50" {
+		t.Fatalf("facts = %+v", facts)
+	}
+}
+
 func TestRepointHostFactUpdatesEveryPoolFact(t *testing.T) {
 	dir := t.TempDir()
 	store := state.NewStore(filepath.Join(dir, config.LocalStateDir))

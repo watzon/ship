@@ -65,6 +65,8 @@ func Execute() error {
 	health.GroupID = ui.GroupOperate
 	maintenance := maintenanceCmd(opts)
 	maintenance.GroupID = ui.GroupOperate
+	ingressGroup := ingressCmd(opts)
+	ingressGroup.GroupID = ui.GroupOperate
 	logs := logsCmd(opts)
 	logs.GroupID = ui.GroupOperate
 	restart := restartCmd(opts)
@@ -101,7 +103,7 @@ func Execute() error {
 		cfg, hosts, plan, scale,
 		provision, migrate, agent, version, release,
 		deploy, promote,
-		status, ps, health, logs, execSvc, proxy, restart, inspect, support, events, releases, lock, unlock, maintenance, prune,
+		status, ps, health, logs, execSvc, proxy, restart, inspect, support, events, releases, lock, unlock, maintenance, ingressGroup, prune,
 		accessory,
 		secrets,
 		recover, rollback,

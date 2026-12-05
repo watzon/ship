@@ -36,7 +36,8 @@ Replacement servers get a unique provider-level name (`web-1-m<timestamp>`) plus
 - Migrate needs a provider that can create servers. For inventory-backed hosts (manual, Terraform, Pulumi, Ansible, SSH config), update the inventory to swap the server, run `ship deploy` to converge placement, and use `ship accessory failover` to move accessory data.
 - Accessories placed on the host must have `backup.command` and `backup.restore_command` configured; writes that land between the backup and the cutover are not carried over, so enable `ship maintenance enable` first when that matters. `--artifact NAME=PATH` restores from a local artifact instead of taking a fresh backup.
 - Service volume data is not migrated; only accessory data moves via backup/restore.
-- Ship manages no DNS. If the host serves ingress, point DNS records at the replacement address printed at the end.
+- Ship manages no DNS. If the host serves ingress, point DNS records at the replacement address printed at the end, or run `ship ingress dns ENV` to list them.
+- A Hetzner host with a pinned Primary IP cannot be migrated, because the old server holds the address while the replacement is created. Delete the old server and run `ship provision apply`; see [Hetzner Primary IPs](configuration/providers/hetzner.md#stable-ingress-ip-primary-ips).
 - `--keep-server` stops workloads on the old server but leaves it in your provider account; `ship provision apply` reports it as extra until you delete it.
 - If the host is [pinned by address](configuration/README.md#pinning-hosts-by-address), update `hosts.pools.<pool>.pin` to the replacement address after the migration. Ship reports a pin that disagrees with the host facts and refuses to provision until it matches.
 
@@ -442,6 +443,20 @@ Ship validates on-demand TLS per environment:
 - On-demand TLS needs a single ingress host. With several ingress hosts, each Caddy keeps its own certificates and ACME challenges race between hosts; shared certificate storage is not supported yet, so Ship refuses the config. `ship doctor` describes each environment's on-demand setup.
 
 Environments can override any `on_demand_tls.ask` field, and `services.<name>.ingress.on_demand` accepts an explicit `false` to turn it off in one environment.
+
+<a id="dns-records-for-ingress"></a>
+**DNS records for ingress.** Ship manages no DNS, but `ship ingress dns ENV` prints the records to add:
+
+```bash
+ship ingress dns production
+ship ingress dns production --cname-target sites.platform.com --json
+```
+
+- Every domain, `*.` wildcard domain, and redirect source gets an `A` record for each ingress host's IPv4 address, spelled as you configured it. The addresses come from the host facts that `ship provision apply` saves, or from `hosts.pools.<pool>.pin`. Ship refuses to guess when neither has an IP address.
+- `AAAA` records appear when the host has an IPv6 address and are marked optional. Publish them only after HTTP and HTTPS reach Caddy over IPv6: ACME validation prefers IPv6 and fails when an `AAAA` record leads elsewhere. When the provider reports a network (Hetzner reports the server's /64), Ship uses its first address, `::1`.
+- With on-demand TLS, the output adds the customer records: `CNAME <customer-subdomain> -> <cname-target>`, and `A <customer-apex> -> <ingress IPv4>` because a CNAME is not allowed at the apex. `--cname-target` names the host customers point their CNAMEs at, such as `sites.platform.com`, and Ship prints its `A` records too.
+- A note warns when an ingress host's IPv4 is not static: a provider-created server without a Hetzner [Primary IP](configuration/providers/hetzner.md#stable-ingress-ip-primary-ips), Vultr `reserved_ipv4`, or OpenStack `floating_ip.address`. Replacing that server changes the address under every `A` record, including customers' apex records.
+- `--json` returns the hosts, records, on-demand records, and notes for automation.
 
 **DNS-01 wildcard certificates.**
 

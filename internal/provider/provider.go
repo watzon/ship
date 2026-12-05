@@ -43,6 +43,7 @@ type Host struct {
 	Name           string
 	Pool           string
 	PublicAddress  string
+	IPv6           string // provider spelling; may be a network such as 2001:db8::/64
 	SSHPort        int
 	IdentityFile   string
 	KnownHostsFile string

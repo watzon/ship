@@ -378,6 +378,8 @@ type fakeHetznerAPI struct {
 	mutations            []string
 	selector             string
 	nextID               int64
+	primaryIPs           []PrimaryIP
+	primaryIPPageSize    int
 }
 
 type createServerRequest struct {
@@ -390,6 +392,7 @@ type createServerRequest struct {
 	UserData   string             `json:"user_data"`
 	Networks   []int64            `json:"networks"`
 	Firewalls  []map[string]int64 `json:"firewalls"`
+	PublicNet  map[string]any     `json:"public_net"`
 }
 
 type createNetworkRequest struct {
@@ -470,14 +473,21 @@ func newFakeHetznerAPI(t *testing.T, existing []Server) *fakeHetznerAPI {
 			api.creates = append(api.creates, req)
 			id := api.nextID
 			api.nextID++
+			publicNet := PublicNet{IPv4: PublicIPv4{IP: fmt.Sprintf("192.0.2.%d", id-99)}}
+			if ref, ok := req.PublicNet["ipv4"].(float64); ok {
+				ip := api.assignPrimaryIP(t, int64(ref), id)
+				publicNet.IPv4 = PublicIPv4{ID: ip.ID, IP: ip.IP}
+			}
+			if ref, ok := req.PublicNet["ipv6"].(float64); ok {
+				ip := api.assignPrimaryIP(t, int64(ref), id)
+				publicNet.IPv6 = PublicIPv6{ID: ip.ID, IP: ip.IP}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"server": Server{
-					ID:     id,
-					Name:   req.Name,
-					Labels: req.Labels,
-					PublicNet: PublicNet{IPv4: PublicIPv4{
-						IP: fmt.Sprintf("192.0.2.%d", id-99),
-					}},
+					ID:        id,
+					Name:      req.Name,
+					Labels:    req.Labels,
+					PublicNet: publicNet,
 				},
 				"action": Action{ID: id, Status: "running"},
 			})
@@ -511,9 +521,49 @@ func newFakeHetznerAPI(t *testing.T, existing []Server) *fakeHetznerAPI {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/servers/"):
 			id := strings.TrimPrefix(r.URL.Path, "/servers/")
 			api.deletes = append(api.deletes, id)
+			serverID, _ := strconv.ParseInt(id, 10, 64)
+			kept := api.primaryIPs[:0]
+			for _, ip := range api.primaryIPs {
+				if ip.AssigneeID != nil && *ip.AssigneeID == serverID {
+					if ip.AutoDelete {
+						continue
+					}
+					ip.AssigneeID = nil
+				}
+				kept = append(kept, ip)
+			}
+			api.primaryIPs = kept
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"action": Action{ID: 200 + int64(len(api.deletes)), Status: "running"},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/primary_ips":
+			api.listPrimaryIPs(w, r)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/primary_ips/"):
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/primary_ips/"), 10, 64)
+			for _, ip := range api.primaryIPs {
+				if ip.ID == id {
+					_ = json.NewEncoder(w).Encode(map[string]any{"primary_ip": ip})
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"Primary IP not found"}}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/primary_ips/"):
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/primary_ips/"), 10, 64)
+			var req struct {
+				AutoDelete *bool `json:"auto_delete"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			for i := range api.primaryIPs {
+				if api.primaryIPs[i].ID == id && req.AutoDelete != nil {
+					api.primaryIPs[i].AutoDelete = *req.AutoDelete
+					_ = json.NewEncoder(w).Encode(map[string]any{"primary_ip": api.primaryIPs[i]})
+					return
+				}
+			}
+			t.Fatalf("PUT %s body %+v", r.URL.Path, req)
 		default:
 			t.Fatalf("%s %s", r.Method, r.URL.Path)
 		}
@@ -529,4 +579,45 @@ func (api *fakeHetznerAPI) client() Client {
 		BaseURL:      api.server.URL,
 		PollInterval: time.Nanosecond,
 	}
+}
+
+func (api *fakeHetznerAPI) listPrimaryIPs(w http.ResponseWriter, r *http.Request) {
+	var matched []PrimaryIP
+	for _, ip := range api.primaryIPs {
+		if name := r.URL.Query().Get("name"); name != "" && ip.Name != name {
+			continue
+		}
+		matched = append(matched, ip)
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	size := api.primaryIPPageSize
+	if size <= 0 {
+		size = len(matched) + 1
+	}
+	start := min((page-1)*size, len(matched))
+	end := min(start+size, len(matched))
+	var next any
+	if end < len(matched) {
+		next = page + 1
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"primary_ips": matched[start:end],
+		"meta":        map[string]any{"pagination": map[string]any{"next_page": next}},
+	})
+}
+
+func (api *fakeHetznerAPI) assignPrimaryIP(t *testing.T, id, serverID int64) PrimaryIP {
+	t.Helper()
+	for i := range api.primaryIPs {
+		if api.primaryIPs[i].ID != id {
+			continue
+		}
+		if api.primaryIPs[i].AssigneeID != nil {
+			t.Fatalf("primary IP %d is already assigned to %d", id, *api.primaryIPs[i].AssigneeID)
+		}
+		api.primaryIPs[i].AssigneeID = &serverID
+		return api.primaryIPs[i]
+	}
+	t.Fatalf("unknown primary IP %d", id)
+	return PrimaryIP{}
 }
