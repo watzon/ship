@@ -57,7 +57,7 @@ type ingressDNSRecord struct {
 type ingressDNSOnDemand struct {
 	Service           string             `json:"service"`
 	CNAMETarget       string             `json:"cname_target,omitempty"`
-	TargetRecords     []ingressDNSRecord `json:"target_records"`
+	TargetRecords     []ingressDNSRecord `json:"target_records,omitempty"`
 	CustomerSubdomain []ingressDNSRecord `json:"customer_subdomain"`
 	CustomerApex      []ingressDNSRecord `json:"customer_apex"`
 }
@@ -181,7 +181,7 @@ func ingressDNSHostFor(host scheduler.Host, facts []state.HostFact) ingressDNSHo
 			break
 		}
 	}
-	for _, address := range []string{fact.IPv4, fact.PublicAddress, host.Contact} {
+	for _, address := range []string{fact.IPv4, fact.PublicAddress, host.ContactTarget()} {
 		addr, ok := ipaddr.Parse(address)
 		if !ok {
 			continue
@@ -201,8 +201,12 @@ func ingressDNSHostFor(host scheduler.Host, facts []state.HostFact) ingressDNSHo
 	if entry.IPv6 == "" && fact.IPv6 != "" {
 		if network, err := netip.ParsePrefix(fact.IPv6); err == nil && network.Addr().Is6() {
 			entry.IPv6Network = fact.IPv6
-			entry.IPv6 = network.Masked().Addr().Next().String()
-		} else if addr, ok := ipaddr.Parse(fact.IPv6); ok && addr.Is6() {
+			if network.IsSingleIP() {
+				entry.IPv6 = network.Addr().String()
+			} else {
+				entry.IPv6 = network.Masked().Addr().Next().String()
+			}
+		} else if addr, ok := ipaddr.Parse(fact.IPv6); ok && addr.Is6() && addr.Zone() == "" {
 			entry.IPv6 = fact.IPv6
 		}
 	}

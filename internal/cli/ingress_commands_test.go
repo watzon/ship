@@ -248,6 +248,81 @@ func TestIngressDNSStaticDomainsOnDedicatedIngressHosts(t *testing.T) {
 	}
 }
 
+func TestIngressDNSManualIPNamedHostWithoutFacts(t *testing.T) {
+	text := `project: demo
+registry: ghcr.io/acme/demo
+
+environments:
+  production:
+    provider:
+      manual: {}
+    hosts:
+      pools:
+        web:
+          hosts:
+            - 203.0.113.77
+            - 2001:db8::77
+
+services:
+  web:
+    image:
+      ref: ghcr.io/acme/demo:web
+    pool: web
+    scale: 2
+    ports: [8080]
+    ingress:
+      domains: [app.example.com]
+`
+	path := writeIngressDNSFixture(t, text, nil)
+	out, err := runIngressDNS(t, path, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view ingressDNSView
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("invalid json %q: %v", out, err)
+	}
+	want := "app.example.com A 203.0.113.77 domain\napp.example.com AAAA 2001:db8::77 domain optional"
+	if got := strings.Join(recordStrings(view.Records), "\n"); got != want {
+		t.Fatalf("records:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestIngressDNSHostIPv6Fact(t *testing.T) {
+	tests := []struct {
+		fact        string
+		wantIPv6    string
+		wantNetwork string
+	}{
+		{fact: "2001:db8:0:1::/64", wantIPv6: "2001:db8:0:1::1", wantNetwork: "2001:db8:0:1::/64"},
+		{fact: "2001:db8:0:1::5/128", wantIPv6: "2001:db8:0:1::5", wantNetwork: "2001:db8:0:1::5/128"},
+		{fact: "2001:db8:0:1::5", wantIPv6: "2001:db8:0:1::5"},
+		{fact: "fe80::1%eth0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.fact, func(t *testing.T) {
+			host := scheduler.Host{Name: "web-1", Pool: "web"}
+			got := ingressDNSHostFor(host, []state.HostFact{{Name: "web-1", Pool: "web", IPv6: tt.fact}})
+			if got.IPv6 != tt.wantIPv6 || got.IPv6Network != tt.wantNetwork {
+				t.Fatalf("ipv6 = %q network = %q, want %q %q", got.IPv6, got.IPv6Network, tt.wantIPv6, tt.wantNetwork)
+			}
+		})
+	}
+}
+
+func TestIngressDNSOnDemandJSONOmitsEmptyTargetRecords(t *testing.T) {
+	path := writeIngressDNSFixture(t, strings.Replace(ingressDNSOnDemandConfig, "PRIMARY_IP\n", "", 1), []state.HostFact{{
+		Name: "web-1", Pool: "web", User: "root", PublicAddress: "203.0.113.50", IPv4: "203.0.113.50",
+	}})
+	out, err := runIngressDNS(t, path, "--json", "--cname-target", "platform.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, `"target_records"`) {
+		t.Fatalf("json has target_records:\n%s", out)
+	}
+}
+
 func TestIngressDNSErrors(t *testing.T) {
 	onDemand := strings.Replace(ingressDNSOnDemandConfig, "PRIMARY_IP\n", "", 1)
 	noIngress := singleHostConfig()
