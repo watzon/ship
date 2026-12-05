@@ -12,6 +12,7 @@ This repository contains the `ship` Go CLI. The entry point is `cmd/ship/main.go
 - `go install ./cmd/ship` installs the local CLI into your Go bin path.
 - `SHIP_LOCAL_REGISTRY_INTEGRATION=1 go test ./internal/docker -run TestLocalRegistryIntegrationBuildPushResolvePull -count=1` runs the optional Docker registry integration test.
 - `go test ./internal/ingress -run TestGeneratedCaddyfileValidatesWithCaddyBinary -count=1` validates generated Caddy config when `caddy` is installed.
+- `SHIP_CADDY_ONDEMAND_INTEGRATION=1 go test ./internal/ingress -run TestCaddyOnDemandTLSIntegration -count=1 -v` runs the optional Docker on-demand TLS test against Pebble.
 
 Live Hetzner gates are skipped by default. See `docs/development.md` before running any command with `SHIP_LIVE_HETZNER` or `SHIP_LIVE_HETZNER_DESTRUCTIVE`.
 
