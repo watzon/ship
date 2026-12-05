@@ -289,6 +289,18 @@ func RequiredNames(cfg *config.Config) ([]string, error) {
 	return names, nil
 }
 
+// CaddyScope is the secret scope rendered for the managed Caddy container.
+const CaddyScope = "ingress-caddy"
+
+// CaddyEnvFilePath returns the remote env file Caddy loads, or "" when Caddy
+// needs no secrets.
+func CaddyEnvFilePath(cfg *config.Config, envName string) string {
+	if cfg == nil || strings.TrimSpace(cfg.Ingress.Caddy.OnDemandTLS.Ask.TokenSecret) == "" {
+		return ""
+	}
+	return RemoteEnvFilePath(envName, CaddyScope)
+}
+
 func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
 	scopes := map[string][]string{}
 	if cfg == nil {
@@ -311,6 +323,13 @@ func RequiredScopes(cfg *config.Config) (map[string][]string, error) {
 		if len(names) > 0 {
 			scopes["accessory-"+accessoryName] = names
 		}
+	}
+	names, err := mergeSecretNames([]string{cfg.Ingress.Caddy.OnDemandTLS.Ask.TokenSecret})
+	if err != nil {
+		return nil, err
+	}
+	if len(names) > 0 {
+		scopes[CaddyScope] = names
 	}
 	return scopes, nil
 }

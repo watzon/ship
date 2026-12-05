@@ -781,7 +781,7 @@ func runMaintenanceEnable(ctx context.Context, w io.Writer, opts *options, envNa
 		return err
 	}
 	hosts := ingress.HostsForEnvironment(cfg, env, placements)
-	caddyfile := ingress.GenerateMaintenanceCaddyfile(cfg, message)
+	caddyfile := ingress.GenerateMaintenanceCaddyfileFromReplicas(cfg, message, ingress.ReplicasFromPlacements(cfg, placements, hosts))
 	if strings.TrimSpace(caddyfile) == "" {
 		return fmt.Errorf("no ingress domains configured for %s", envName)
 	}
@@ -893,6 +893,7 @@ func maintenanceIngressAction(cfg *config.Config, envName, stateDir, caddyfile s
 		CaddyName:         deployment.CaddyContainerName(cfg.Project, envName),
 		CaddyDataVolume:   deployment.CaddyDataVolume(cfg, envName),
 		CaddyConfigVolume: deployment.CaddyConfigVolume(cfg, envName),
+		CaddyEnvFile:      secrets.CaddyEnvFilePath(cfg, envName),
 		CaddyLabels:       deployment.CaddyLabels(cfg.Project, envName),
 		Network:           deployment.DockerNetworkName(cfg, envName),
 		NetworkDriver:     deployment.DockerNetworkDriver(cfg),

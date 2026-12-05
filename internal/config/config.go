@@ -2065,6 +2065,24 @@ type Ingress struct {
 	Domains   []string          `yaml:"domains"`
 	Redirects []IngressRedirect `yaml:"redirects"`
 	Health    IngressHealth     `yaml:"health"`
+	// OnDemand serves any host that ingress.caddy.on_demand_tls.ask approves,
+	// issuing certificates at the first TLS handshake.
+	OnDemand *bool `yaml:"on_demand"`
+}
+
+// OnDemandEnabled reports whether the service serves on-demand TLS hosts.
+func (i *Ingress) OnDemandEnabled() bool {
+	return i != nil && i.OnDemand != nil && *i.OnDemand
+}
+
+// HasSites reports whether the service gets public Caddy site blocks.
+func (i *Ingress) HasSites() bool {
+	return i != nil && (len(i.Domains) > 0 || i.OnDemandEnabled())
+}
+
+// IsWildcardDomain reports whether domain is a "*.example.com" pattern.
+func IsWildcardDomain(domain string) bool {
+	return strings.HasPrefix(domain, "*.")
 }
 
 type IngressRedirect struct {
@@ -2144,10 +2162,43 @@ type IngressConfig struct {
 }
 
 type CaddyConfig struct {
-	Image        string `yaml:"image"`
-	Email        string `yaml:"email"`
-	DataVolume   string `yaml:"data_volume"`
-	ConfigVolume string `yaml:"config_volume"`
+	Image        string            `yaml:"image"`
+	Email        string            `yaml:"email"`
+	DataVolume   string            `yaml:"data_volume"`
+	ConfigVolume string            `yaml:"config_volume"`
+	OnDemandTLS  OnDemandTLSConfig `yaml:"on_demand_tls"`
+}
+
+type OnDemandTLSConfig struct {
+	Ask OnDemandTLSAsk `yaml:"ask"`
+}
+
+// OnDemandTLSAsk is the app endpoint Caddy asks before issuing a certificate
+// for a host. TokenSecret names a Ship secret that Caddy sends to the app as
+// the X-Ship-Ask-Token header.
+type OnDemandTLSAsk struct {
+	Service     string `yaml:"service"`
+	Path        string `yaml:"path"`
+	TokenSecret string `yaml:"token_secret"`
+}
+
+// OnDemandTLSService returns the service with ingress.on_demand enabled, or
+// "" when there is none. Validation allows at most one per environment.
+func (c *Config) OnDemandTLSService() string {
+	if c == nil {
+		return ""
+	}
+	names := make([]string, 0, len(c.Services))
+	for name, svc := range c.Services {
+		if svc.Ingress.OnDemandEnabled() {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return names[0]
 }
 
 type Rolling struct {
@@ -2572,6 +2623,7 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Sprintf("environment %q must resolve at least one service", envName))
 		}
 		errs = append(errs, validateServices(fmt.Sprintf("environment %q ", envName), resolved.Services)...)
+		errs = append(errs, validateOnDemandTLS(envName, resolved, env)...)
 		errs = append(errs, validateAccessories(fmt.Sprintf("environment %q ", envName), resolved.Accessories)...)
 		for svcName, svc := range resolved.Services {
 			if _, ok := env.Hosts.Pools[svc.Pool]; !ok {
@@ -2785,11 +2837,28 @@ func validateServices(prefix string, services map[string]Service) []string {
 func validateIngressDomains(label string, domains []string) []string {
 	var errs []string
 	for i, domain := range domains {
-		if msg := validateIngressDomainName(domain); msg != "" {
+		if msg := validateIngressDomainPattern(domain); msg != "" {
 			errs = append(errs, fmt.Sprintf("%s[%d] %s", label, i, msg))
 		}
 	}
 	return errs
+}
+
+// validateIngressDomainPattern accepts what validateIngressDomainName accepts
+// plus a single leading "*." label. Whether a wildcard is allowed depends on
+// the resolved environment; see validateOnDemandTLS.
+func validateIngressDomainPattern(domain string) string {
+	rest, ok := strings.CutPrefix(domain, "*.")
+	if !ok {
+		return validateIngressDomainName(domain)
+	}
+	if msg := validateIngressDomainName(rest); msg != "" {
+		return fmt.Sprintf("wildcard %q must be a single leading '*.' label followed by a domain name: %s", domain, msg)
+	}
+	if !strings.Contains(strings.TrimSuffix(rest, "."), ".") {
+		return fmt.Sprintf("wildcard %q must cover subdomains of a domain like *.example.com, not a top-level domain", domain)
+	}
+	return ""
 }
 
 // validateIngressDomainName returns a problem description for a domain that
@@ -2882,7 +2951,11 @@ func validateIngressDuplicates(prefix string, services map[string]Service) []str
 	seen := map[string]claimant{}
 	var errs []string
 	claim := func(domain, where string, proxied bool) {
-		if validateIngressDomainName(domain) != "" {
+		validate := validateIngressDomainName
+		if proxied {
+			validate = validateIngressDomainPattern
+		}
+		if validate(domain) != "" {
 			return
 		}
 		key := canonicalIngressDomain(domain)
@@ -3195,7 +3268,107 @@ func validateCaddyConfig(label string, caddy CaddyConfig) []string {
 			errs = append(errs, fmt.Sprintf("%s.email %s", label, msg))
 		}
 	}
+	ask := caddy.OnDemandTLS.Ask
+	if ask.Path != "" {
+		if msg := validateAskPath(ask.Path); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s.on_demand_tls.ask.path %s", label, msg))
+		}
+	}
+	if ask.TokenSecret != "" && !validEnvName(ask.TokenSecret) {
+		errs = append(errs, fmt.Sprintf("%s.on_demand_tls.ask.token_secret %q must be a secret name of letters, digits, and underscores, like SHIP_TLS_ASK_TOKEN", label, ask.TokenSecret))
+	}
 	return errs
+}
+
+// validateAskPath rejects anything that is not a plain absolute URL path,
+// since the path is written into the Caddyfile unquoted.
+func validateAskPath(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Sprintf("%q must start with '/'", path)
+	}
+	for _, r := range path {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("{}\"'`#\\*?", r) {
+			return fmt.Sprintf("%q must be a plain URL path without whitespace, quotes, braces, '#', '*', '?', or '\\'", path)
+		}
+	}
+	return ""
+}
+
+// validateOnDemandTLS checks the on-demand TLS rules that depend on the
+// resolved environment: services, hosts, and the merged ingress.caddy block.
+func validateOnDemandTLS(envName string, cfg *Config, env Environment) []string {
+	prefix := fmt.Sprintf("environment %q ", envName)
+	var errs []string
+	names := make([]string, 0, len(cfg.Services))
+	for name := range cfg.Services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var onDemand []string
+	for _, name := range names {
+		ing := cfg.Services[name].Ingress
+		if ing.OnDemandEnabled() {
+			onDemand = append(onDemand, name)
+		}
+		if ing == nil {
+			continue
+		}
+		for i, domain := range ing.Domains {
+			if IsWildcardDomain(domain) && !ing.OnDemandEnabled() {
+				errs = append(errs, fmt.Sprintf("%sservice %q ingress.domains[%d] wildcard %q requires ingress.on_demand: true on this service", prefix, name, i, domain))
+			}
+		}
+	}
+	if len(onDemand) > 1 {
+		errs = append(errs, fmt.Sprintf("%sservices %s all set ingress.on_demand; only one service per environment can serve on-demand TLS hosts", prefix, strings.Join(onDemand, ", ")))
+	}
+	if len(onDemand) == 0 {
+		return errs
+	}
+	ask := cfg.Ingress.Caddy.OnDemandTLS.Ask
+	if strings.TrimSpace(ask.Service) == "" || strings.TrimSpace(ask.Path) == "" {
+		errs = append(errs, fmt.Sprintf("%sservice %q ingress.on_demand requires ingress.caddy.on_demand_tls.ask.service and ask.path; Ship never enables on-demand TLS without an ask endpoint", prefix, onDemand[0]))
+	}
+	if ask.Service != "" {
+		askSvc, ok := cfg.Services[ask.Service]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Sprintf("%singress.caddy.on_demand_tls.ask.service %q is not a service in this environment", prefix, ask.Service))
+		case len(askSvc.Ports) == 0:
+			errs = append(errs, fmt.Sprintf("%singress.caddy.on_demand_tls.ask.service %q must define ports", prefix, ask.Service))
+		case ask.Service != onDemand[0]:
+			od := cfg.Services[onDemand[0]]
+			if askSvc.Pool != od.Pool || askSvc.Scale != od.Scale {
+				errs = append(errs, fmt.Sprintf("%singress.caddy.on_demand_tls.ask.service %q must be the on-demand service %q or run in the same pool with the same scale", prefix, ask.Service, onDemand[0]))
+			}
+		}
+	}
+	if n := ingressHostCount(env, cfg.Services); n > 1 {
+		errs = append(errs, fmt.Sprintf("%sservice %q ingress.on_demand needs a single ingress host, but this environment has %d; on-demand TLS across several ingress hosts needs shared certificate storage, which Ship does not support yet", prefix, onDemand[0], n))
+	}
+	return errs
+}
+
+// ingressHostCount mirrors ingress.HostsFor: every host in a dedicated
+// "ingress" pool, otherwise every host that runs a replica of a service with
+// public sites. Replicas fill a pool's hosts in order from the first.
+func ingressHostCount(env Environment, services map[string]Service) int {
+	if n := len(env.Hosts.Pools["ingress"].HostNames("ingress")); n > 0 {
+		return n
+	}
+	perPool := map[string]int{}
+	for _, svc := range services {
+		if !svc.Ingress.HasSites() {
+			continue
+		}
+		used := min(svc.Scale, len(env.Hosts.Pools[svc.Pool].HostNames(svc.Pool)))
+		perPool[svc.Pool] = max(perPool[svc.Pool], used)
+	}
+	total := 0
+	for _, n := range perPool {
+		total += n
+	}
+	return total
 }
 
 func validateCaddyEmail(email string) string {
@@ -3832,6 +4005,9 @@ func mergeIngressPtr(base *Ingress, override *Ingress) *Ingress {
 		merged.Redirects = append([]IngressRedirect(nil), override.Redirects...)
 	}
 	merged.Health = mergeIngressHealth(base.Health, override.Health)
+	if override.OnDemand != nil {
+		merged.OnDemand = override.OnDemand
+	}
 	return &merged
 }
 
@@ -3987,6 +4163,16 @@ func mergeIngressConfig(base, override IngressConfig) IngressConfig {
 	}
 	if override.Caddy.ConfigVolume != "" {
 		out.Caddy.ConfigVolume = override.Caddy.ConfigVolume
+	}
+	ask, overrideAsk := &out.Caddy.OnDemandTLS.Ask, override.Caddy.OnDemandTLS.Ask
+	if overrideAsk.Service != "" {
+		ask.Service = overrideAsk.Service
+	}
+	if overrideAsk.Path != "" {
+		ask.Path = overrideAsk.Path
+	}
+	if overrideAsk.TokenSecret != "" {
+		ask.TokenSecret = overrideAsk.TokenSecret
 	}
 	return out
 }

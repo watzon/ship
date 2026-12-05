@@ -17,6 +17,10 @@ const (
 	defaultRedirectCode                    = 308
 )
 
+// OnDemandAskAddress is Caddy's loopback listener that proxies on-demand TLS
+// ask requests to the app. Ship never publishes this port.
+const OnDemandAskAddress = "127.0.0.1:5455"
+
 type Upstream struct {
 	Service string
 	Host    string
@@ -27,6 +31,137 @@ type Replica struct {
 	Service string
 	Host    string
 	Port    int
+}
+
+// onDemandSettings is the on-demand TLS setup of an environment: the
+// service that serves the catch-all site and the ask endpoint.
+type onDemandSettings struct {
+	service string
+	ask     config.OnDemandTLSAsk
+}
+
+// onDemandTLS reports the on-demand TLS settings. It is active only when a
+// service enables ingress.on_demand and the ask service and path are set, so
+// Ship never emits an on-demand site that Caddy would serve without asking.
+func onDemandTLS(cfg *config.Config) (onDemandSettings, bool) {
+	service := cfg.OnDemandTLSService()
+	ask := cfg.Ingress.Caddy.OnDemandTLS.Ask
+	if service == "" || strings.TrimSpace(ask.Service) == "" || strings.TrimSpace(ask.Path) == "" {
+		return onDemandSettings{}, false
+	}
+	return onDemandSettings{service: service, ask: ask}, true
+}
+
+// proxiedService reports whether Caddy proxies to the service: it has public
+// sites, or it answers on-demand TLS asks.
+func proxiedService(cfg *config.Config, name string) bool {
+	svc, ok := cfg.Services[name]
+	if !ok || len(svc.Ports) == 0 {
+		return false
+	}
+	if svc.Ingress.HasSites() {
+		return true
+	}
+	od, active := onDemandTLS(cfg)
+	return active && od.ask.Service == name
+}
+
+type siteBlock struct {
+	service   string
+	addresses []string
+	onDemand  bool
+}
+
+// siteBlocks lists public sites in emit order: exact domains, wildcard
+// domains, then the on-demand catch-all. Addresses keep the configured
+// spelling. Wildcard and catch-all sites exist only while on-demand TLS is
+// active.
+func siteBlocks(cfg *config.Config) []siteBlock {
+	_, active := onDemandTLS(cfg)
+	var exact, wildcard, catchAll []siteBlock
+	for _, name := range sortedServiceNames(cfg) {
+		ing := cfg.Services[name].Ingress
+		if !ing.HasSites() {
+			continue
+		}
+		var exactDomains, wildcardDomains []string
+		for _, domain := range ing.Domains {
+			if config.IsWildcardDomain(domain) {
+				wildcardDomains = append(wildcardDomains, domain)
+			} else {
+				exactDomains = append(exactDomains, domain)
+			}
+		}
+		sort.Strings(exactDomains)
+		sort.Strings(wildcardDomains)
+		if len(exactDomains) > 0 {
+			exact = append(exact, siteBlock{service: name, addresses: exactDomains})
+		}
+		if !active {
+			continue
+		}
+		if len(wildcardDomains) > 0 {
+			wildcard = append(wildcard, siteBlock{service: name, addresses: wildcardDomains, onDemand: true})
+		}
+		if ing.OnDemandEnabled() {
+			catchAll = append(catchAll, siteBlock{service: name, addresses: []string{"https://"}, onDemand: true})
+		}
+	}
+	return append(append(exact, wildcard...), catchAll...)
+}
+
+func sortedServiceNames(cfg *config.Config) []string {
+	names := make([]string, 0, len(cfg.Services))
+	for name := range cfg.Services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// writeSiteHeader opens a public site block: on-demand certificates when
+// needed, and a 404 for the ask path so the internet cannot reach it.
+func writeSiteHeader(b *strings.Builder, cfg *config.Config, site siteBlock) {
+	fmt.Fprintf(b, "%s {\n", strings.Join(site.addresses, ", "))
+	if site.onDemand {
+		b.WriteString("  tls {\n")
+		b.WriteString("    on_demand\n")
+		b.WriteString("  }\n")
+	}
+	if od, active := onDemandTLS(cfg); active {
+		fmt.Fprintf(b, "  @ask path %s\n", od.ask.Path)
+		b.WriteString("  respond @ask 404\n")
+	}
+}
+
+// writeAskSite emits the loopback site that Caddy's on-demand ask URL
+// points at. It adds the ask token from Caddy's environment, so the token
+// never appears in the Caddyfile.
+func writeAskSite(b *strings.Builder, cfg *config.Config, upstreams map[string][]Upstream) {
+	od, active := onDemandTLS(cfg)
+	if !active || len(upstreams[od.ask.Service]) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "http://%s {\n", OnDemandAskAddress)
+	b.WriteString("  bind 127.0.0.1\n")
+	writeReverseProxy(b, cfg.Services[od.ask.Service], upstreams[od.ask.Service], strings.TrimSpace(od.ask.TokenSecret))
+	b.WriteString("}\n\n")
+}
+
+// writeReverseProxy proxies to upstreams. A non-empty tokenEnv adds the ask
+// token header, read from that variable in Caddy's environment.
+func writeReverseProxy(b *strings.Builder, svc config.Service, upstreams []Upstream, tokenEnv string) {
+	b.WriteString("  reverse_proxy")
+	for _, upstream := range upstreams {
+		fmt.Fprintf(b, " %s:%d", upstream.Host, upstream.Port)
+	}
+	b.WriteString(" {\n")
+	b.WriteString("    lb_policy round_robin\n")
+	if tokenEnv != "" {
+		fmt.Fprintf(b, "    header_up X-Ship-Ask-Token {env.%s}\n", tokenEnv)
+	}
+	writeProxyHealth(b, svc)
+	b.WriteString("  }\n")
 }
 
 type redirectBlock struct {
@@ -45,10 +180,10 @@ func ReplicasFromPlacements(cfg *config.Config, placements []scheduler.Placement
 	dockerUpstream := dockerUpstreamServices(cfg, placements, ingressHosts)
 	var replicas []Replica
 	for _, placement := range placements {
-		svc := cfg.Services[placement.Service]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 || len(svc.Ports) == 0 {
+		if !proxiedService(cfg, placement.Service) {
 			continue
 		}
+		svc := cfg.Services[placement.Service]
 		replicas = append(replicas, Replica{
 			Service: placement.Service,
 			Host:    upstreamHost(placement, dockerUpstream[placement.Service]),
@@ -62,8 +197,7 @@ func dockerUpstreamServices(cfg *config.Config, placements []scheduler.Placement
 	coLocated := ingressHostNames(ingressHosts)
 	hostsByService := map[string]map[string]struct{}{}
 	for _, placement := range placements {
-		svc := cfg.Services[placement.Service]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 || len(svc.Ports) == 0 {
+		if !proxiedService(cfg, placement.Service) {
 			continue
 		}
 		if hostsByService[placement.Service] == nil {
@@ -103,20 +237,37 @@ func upstreamHost(placement scheduler.Placement, useDocker bool) string {
 }
 
 func GenerateCaddyfileFromReplicas(cfg *config.Config, replicas []Replica) string {
-	upstreams := map[string][]Upstream{}
-	serviceNames := make([]string, 0, len(cfg.Services))
-	for name := range cfg.Services {
-		serviceNames = append(serviceNames, name)
+	upstreams := collectUpstreams(cfg, replicas)
+	var b strings.Builder
+	writeAskSite(&b, cfg, upstreams)
+	for _, site := range siteBlocks(cfg) {
+		if len(upstreams[site.service]) == 0 {
+			continue
+		}
+		svc := cfg.Services[site.service]
+		writeSiteHeader(&b, cfg, site)
+		b.WriteString("  encode zstd gzip\n")
+		if svc.Health.HTTP != "" {
+			b.WriteString("  handle /_ship/health {\n")
+			b.WriteString("    respond \"ok\" 200\n")
+			b.WriteString("  }\n")
+		}
+		writeReverseProxy(&b, svc, upstreams[site.service], "")
+		b.WriteString("}\n\n")
 	}
-	sort.Strings(serviceNames)
+	writeRedirects(&b, cfg)
+	return withGlobalOptions(cfg, b.String())
+}
+
+func collectUpstreams(cfg *config.Config, replicas []Replica) map[string][]Upstream {
+	upstreams := map[string][]Upstream{}
 	for _, replica := range replicas {
-		svc := cfg.Services[replica.Service]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 || len(svc.Ports) == 0 {
+		if !proxiedService(cfg, replica.Service) {
 			continue
 		}
 		port := replica.Port
 		if port == 0 {
-			port = svc.Ports[0]
+			port = cfg.Services[replica.Service].Ports[0]
 		}
 		upstreams[replica.Service] = append(upstreams[replica.Service], Upstream{
 			Service: replica.Service,
@@ -132,47 +283,27 @@ func GenerateCaddyfileFromReplicas(cfg *config.Config, replicas []Replica) strin
 			return upstreams[serviceName][i].Port < upstreams[serviceName][j].Port
 		})
 	}
-	var b strings.Builder
-	for _, serviceName := range serviceNames {
-		svc := cfg.Services[serviceName]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 {
-			continue
-		}
-		if len(upstreams[serviceName]) == 0 {
-			continue
-		}
-		domains := append([]string(nil), svc.Ingress.Domains...)
-		sort.Strings(domains)
-		fmt.Fprintf(&b, "%s {\n", strings.Join(domains, ", "))
-		b.WriteString("  encode zstd gzip\n")
-		if svc.Health.HTTP != "" {
-			b.WriteString("  handle /_ship/health {\n")
-			b.WriteString("    respond \"ok\" 200\n")
-			b.WriteString("  }\n")
-		}
-		b.WriteString("  reverse_proxy")
-		for _, upstream := range upstreams[serviceName] {
-			fmt.Fprintf(&b, " %s:%d", upstream.Host, upstream.Port)
-		}
-		b.WriteString(" {\n")
-		b.WriteString("    lb_policy round_robin\n")
-		writeProxyHealth(&b, svc)
-		b.WriteString("  }\n")
-		b.WriteString("}\n\n")
-	}
-	writeRedirects(&b, cfg)
-	return withGlobalOptions(cfg, b.String())
+	return upstreams
 }
 
 // writeGlobalOptions emits Caddy's global options block, or nothing when no
-// global option is configured.
+// global option is configured. It never emits the deprecated on_demand_tls
+// interval and burst options; the ask endpoint does the rate limiting.
 func writeGlobalOptions(b *strings.Builder, cfg *config.Config) {
 	email := strings.TrimSpace(cfg.Ingress.Caddy.Email)
-	if email == "" {
+	od, active := onDemandTLS(cfg)
+	if email == "" && !active {
 		return
 	}
 	b.WriteString("{\n")
-	fmt.Fprintf(b, "\temail %s\n", email)
+	if email != "" {
+		fmt.Fprintf(b, "\temail %s\n", email)
+	}
+	if active {
+		b.WriteString("\ton_demand_tls {\n")
+		fmt.Fprintf(b, "\t\task http://%s%s\n", OnDemandAskAddress, od.ask.Path)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("}\n\n")
 }
 
@@ -332,24 +463,21 @@ func intDefault(configured, fallback int) int {
 }
 
 func GenerateMaintenanceCaddyfile(cfg *config.Config, message string) string {
+	return GenerateMaintenanceCaddyfileFromReplicas(cfg, message, nil)
+}
+
+// GenerateMaintenanceCaddyfileFromReplicas answers every public site with a
+// 503 page. It keeps the on-demand TLS setup, including the ask site when
+// the ask service has replicas, so issued certificates stay in use.
+func GenerateMaintenanceCaddyfileFromReplicas(cfg *config.Config, message string, replicas []Replica) string {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		message = "Service temporarily unavailable for maintenance."
 	}
-	serviceNames := make([]string, 0, len(cfg.Services))
-	for name := range cfg.Services {
-		serviceNames = append(serviceNames, name)
-	}
-	sort.Strings(serviceNames)
 	var b strings.Builder
-	for _, serviceName := range serviceNames {
-		svc := cfg.Services[serviceName]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 {
-			continue
-		}
-		domains := append([]string(nil), svc.Ingress.Domains...)
-		sort.Strings(domains)
-		fmt.Fprintf(&b, "%s {\n", strings.Join(domains, ", "))
+	writeAskSite(&b, cfg, collectUpstreams(cfg, replicas))
+	for _, site := range siteBlocks(cfg) {
+		writeSiteHeader(&b, cfg, site)
 		b.WriteString("  encode zstd gzip\n")
 		b.WriteString("  header Cache-Control \"no-store\"\n")
 		fmt.Fprintf(&b, "  respond %q 503\n", message)
@@ -375,8 +503,7 @@ func HostsFor(cfg *config.Config, hosts []scheduler.Host, placements []scheduler
 
 	byName := map[string]scheduler.Host{}
 	for _, placement := range placements {
-		svc := cfg.Services[placement.Service]
-		if svc.Ingress == nil || len(svc.Ingress.Domains) == 0 {
+		if !cfg.Services[placement.Service].Ingress.HasSites() {
 			continue
 		}
 		byName[placement.Host.Name] = placement.Host
