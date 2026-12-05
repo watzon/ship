@@ -43,9 +43,10 @@ Optional local integrations, with no cloud credentials:
 ```bash
 SHIP_LOCAL_REGISTRY_INTEGRATION=1 go test ./internal/docker -run TestLocalRegistryIntegrationBuildPushResolvePull -count=1
 go test ./internal/ingress -run TestGeneratedCaddyfileValidatesWithCaddyBinary -count=1
+SHIP_CADDY_ONDEMAND_INTEGRATION=1 go test ./internal/ingress -run TestCaddyOnDemandTLSIntegration -count=1 -v
 ```
 
-The registry test starts a local Docker `registry:2` container. The Caddy validation test runs when a local `caddy` binary is available.
+The registry test starts a local Docker `registry:2` container. The Caddy validation test runs when a local `caddy` binary is available. The on-demand TLS test runs Ship's generated Caddyfile in `caddy:2` against Pebble, `pebble-challtestsrv`, and a stub ask endpoint on a temporary Docker network. It checks that an approved host gets a certificate, a denied host causes no ACME order, and the ask path returns 404 on the public port. It removes its containers and network when it finishes.
 
 ## Test private container access
 

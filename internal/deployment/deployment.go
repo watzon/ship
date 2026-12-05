@@ -18,6 +18,7 @@ import (
 	"github.com/watzon/ship/internal/fsatomic"
 	"github.com/watzon/ship/internal/ingress"
 	"github.com/watzon/ship/internal/scheduler"
+	"github.com/watzon/ship/internal/secrets"
 )
 
 const (
@@ -72,6 +73,7 @@ type Action struct {
 	CaddyName         string
 	CaddyDataVolume   string
 	CaddyConfigVolume string
+	CaddyEnvFile      string
 	CaddyLabels       map[string]string
 	DrainTimeout      time.Duration
 	PauseDuration     time.Duration
@@ -341,6 +343,7 @@ func BuildActions(input PlanInput) ([]Action, error) {
 			CaddyName:         CaddyContainerName(input.Config.Project, input.EnvName),
 			CaddyDataVolume:   caddyDataVolume(input.Config, input.EnvName),
 			CaddyConfigVolume: caddyConfigVolume(input.Config, input.EnvName),
+			CaddyEnvFile:      secrets.CaddyEnvFilePath(input.Config, input.EnvName),
 			CaddyLabels:       CaddyLabels(input.Config.Project, input.EnvName),
 			Network:           networkName,
 			NetworkDriver:     networkDriver,
@@ -748,7 +751,7 @@ func clearIngressHosts(input PlanInput) []scheduler.Host {
 		}
 		shipByName[item.Host.Name] = item.Host
 		serviceName := item.Container.Labels[docker.LabelService]
-		if svc, ok := input.Config.Services[serviceName]; ok && svc.Ingress != nil && len(svc.Ingress.Domains) > 0 {
+		if svc, ok := input.Config.Services[serviceName]; ok && svc.Ingress.HasSites() {
 			ingressedByName[item.Host.Name] = item.Host
 		}
 	}
@@ -841,6 +844,9 @@ func applyCaddyContainer(ctx context.Context, host scheduler.Host, action Action
 		"-v", remotePath + ":/etc/caddy/Caddyfile:ro",
 		"-v", dataVolume + ":/data",
 		"-v", configVolume + ":/config",
+	}
+	if envFile := strings.TrimSpace(action.CaddyEnvFile); envFile != "" {
+		args = append(args, "--env-file", envFile)
 	}
 	if err := client.Call(ctx, "run_container", agent.RunContainerParams{
 		Name:    name,

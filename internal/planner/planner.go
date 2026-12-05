@@ -116,8 +116,12 @@ func DeploymentPlan(cfg *config.Config, envName string) (Plan, error) {
 	}
 	for _, name := range serviceNames {
 		svc := cfg.Services[name]
-		if svc.Ingress != nil && len(svc.Ingress.Domains) > 0 {
-			plan.Actions = append(plan.Actions, Action{Kind: "ingress", Target: name, Details: strings.Join(svc.Ingress.Domains, ", ")})
+		if svc.Ingress.HasSites() {
+			sites := append([]string(nil), svc.Ingress.Domains...)
+			if svc.Ingress.OnDemandEnabled() {
+				sites = append(sites, "on-demand TLS (https://)")
+			}
+			plan.Actions = append(plan.Actions, Action{Kind: "ingress", Target: name, Details: strings.Join(sites, ", ")})
 		}
 	}
 	return plan, nil

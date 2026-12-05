@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/watzon/ship/internal/config"
+	"github.com/watzon/ship/internal/deployment"
 	"github.com/watzon/ship/internal/docker"
 	"github.com/watzon/ship/internal/hostfacts"
 	"github.com/watzon/ship/internal/provider"
@@ -150,6 +151,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options) Report {
 	checks = append(checks, providerCredentialChecks(cfg, opts.LookupEnv, opts.ProviderFor)...)
 	checks = append(checks, secretChecks(cfg)...)
 	checks = append(checks, buildPathChecks(cfg, opts.ConfigPath)...)
+	checks = append(checks, onDemandTLSChecks(cfg, opts.Environment)...)
 	checks = append(checks, remoteChecks(ctx, cfg, opts.ConfigPath, opts.Environment, opts.Remote)...)
 
 	return NewReport(checks)
@@ -279,8 +281,59 @@ func remoteChecks(ctx context.Context, cfg *config.Config, configPath string, en
 		checks = append(checks, remoteCommandCheck(ctx, runner, host, prefix+" docker boot", "systemctl is-enabled docker >/dev/null && systemctl is-active docker >/dev/null", "docker.service is enabled and active"))
 		checks = append(checks, remoteCommandCheck(ctx, runner, host, prefix+" state dir", "test -d "+config.RemoteStateDir+" && test -w "+config.RemoteStateDir, config.RemoteStateDir+" is writable"))
 		checks = append(checks, remoteCommandCheck(ctx, runner, host, prefix+" ship binary", "test -x "+config.RemoteBinaryPath, config.RemoteBinaryPath+" is installed"))
+		if check, ok := caddyDataVolumeCheck(ctx, cfg, runner, host, prefix); ok {
+			checks = append(checks, check)
+		}
 	}
 	return checks
+}
+
+// onDemandTLSChecks explains the on-demand TLS setup of each environment
+// that uses it. Validation already refuses more than one ingress host.
+func onDemandTLSChecks(cfg *config.Config, onlyEnv string) []Check {
+	var checks []Check
+	for _, envName := range sortedEnvironmentNames(cfg) {
+		if onlyEnv != "" && envName != onlyEnv {
+			continue
+		}
+		resolved, _, err := cfg.ResolveEnvironment(envName)
+		if err != nil {
+			continue
+		}
+		service := resolved.OnDemandTLSService()
+		if service == "" {
+			continue
+		}
+		ask := resolved.Ingress.Caddy.OnDemandTLS.Ask
+		message := fmt.Sprintf("service %q serves on-demand TLS hosts that %s approves at %s; runs on a single ingress host because several hosts would need shared certificate storage, which Ship does not support yet", service, ask.Service, ask.Path)
+		if ask.TokenSecret == "" {
+			message += "; no ask.token_secret is set, so the app must guard the ask endpoint some other way"
+		}
+		checks = append(checks, pass("ingress:"+envName+" on-demand tls", message))
+	}
+	return checks
+}
+
+// caddyDataVolumeCheck warns when the running Caddy container stores its
+// certificates in a different volume than the config now names. Switching
+// volumes orphans issued certificates, and reissuing them all can hit ACME
+// rate limits. It reports nothing when the host runs no Ship Caddy.
+func caddyDataVolumeCheck(ctx context.Context, cfg *config.Config, runner RemoteRunner, host remoteHost, prefix string) (Check, bool) {
+	resolved, _, err := cfg.ResolveEnvironment(host.Environment)
+	if err != nil {
+		return Check{}, false
+	}
+	name := deployment.CaddyContainerName(resolved.Project, host.Environment)
+	out, err := runner.Run(ctx, host.Host, "docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Name}}{{end}}{{end}}' "+name)
+	current := strings.TrimSpace(out)
+	if err != nil || current == "" {
+		return Check{}, false
+	}
+	want := deployment.CaddyDataVolume(resolved, host.Environment)
+	if current == want {
+		return pass(prefix+" caddy data volume", "caddy stores certificates in "+want), true
+	}
+	return warn(prefix+" caddy data volume", fmt.Sprintf("caddy stores certificates in volume %q, but ingress.caddy.data_volume now resolves to %q; the next deploy switches volumes and Caddy reissues every certificate, which can hit ACME rate limits. Keep %q unless you mean to start over", current, want, current)), true
 }
 
 func remoteLinuxCheck(ctx context.Context, runner RemoteRunner, host remoteHost, prefix string) Check {

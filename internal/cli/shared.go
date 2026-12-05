@@ -21,6 +21,7 @@ import (
 	"github.com/watzon/ship/internal/config"
 	"github.com/watzon/ship/internal/deployment"
 	"github.com/watzon/ship/internal/hostfacts"
+	"github.com/watzon/ship/internal/ingress"
 	"github.com/watzon/ship/internal/scheduler"
 	"github.com/watzon/ship/internal/secrets"
 	"github.com/watzon/ship/internal/shipbinary"
@@ -920,6 +921,12 @@ func serviceSecretEnvFiles(cfg *config.Config, hosts []scheduler.Host, envName s
 		envFiles[placement.Service] = path
 		key := placement.Host.Name + "\x00" + path
 		writesByKey[key] = remoteSecretFile{Host: placement.Host, Path: path, Content: file.Content}
+	}
+	if file, ok := rendered.Scopes[secrets.CaddyScope]; ok {
+		path := secrets.CaddyEnvFilePath(cfg, envName)
+		for _, host := range ingress.HostsFor(cfg, hosts, placements) {
+			writesByKey[host.Name+"\x00"+path] = remoteSecretFile{Host: host, Path: path, Content: file.Content}
+		}
 	}
 	writes := make([]remoteSecretFile, 0, len(writesByKey))
 	for _, write := range writesByKey {

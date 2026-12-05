@@ -58,3 +58,32 @@ func TestGeneratedCaddyfileValidatesWithCaddyBinary(t *testing.T) {
 		t.Fatalf("caddy validate failed: %v\n%s", err, out)
 	}
 }
+
+func TestGeneratedCaddyfileValidatesWithCaddyBinaryOnDemand(t *testing.T) {
+	caddyPath, err := exec.LookPath("caddy")
+	if err != nil {
+		t.Skip("caddy is not installed")
+	}
+	for name, file := range map[string]string{
+		"proxy with token":         GenerateCaddyfileFromReplicas(onDemandConfig("SHIP_TLS_ASK_TOKEN"), onDemandReplicas),
+		"proxy without token":      GenerateCaddyfileFromReplicas(onDemandConfig(""), onDemandReplicas),
+		"maintenance with token":   GenerateMaintenanceCaddyfileFromReplicas(onDemandConfig("SHIP_TLS_ASK_TOKEN"), "down", onDemandReplicas),
+		"maintenance without asks": GenerateMaintenanceCaddyfile(onDemandConfig(""), "down"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(file, "on_demand_tls {") {
+				t.Fatalf("expected on-demand config:\n%s", file)
+			}
+			path := filepath.Join(t.TempDir(), "Caddyfile")
+			if err := os.WriteFile(path, []byte(file), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, caddyPath, "validate", "--config", path, "--adapter", "caddyfile").CombinedOutput()
+			if err != nil {
+				t.Fatalf("caddy validate failed: %v\n%s\n%s", err, out, file)
+			}
+		})
+	}
+}

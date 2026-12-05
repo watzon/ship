@@ -1559,6 +1559,54 @@ func TestDeployPreservesMaintenanceIngress(t *testing.T) {
 	}
 }
 
+func TestDeployPreservesMaintenanceIngressKeepsOnDemandAskSite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, config.DefaultConfigFile)
+	text := strings.Replace(rollingDeployConfig(), "environments:\n", "ingress:\n  caddy:\n    on_demand_tls:\n      ask:\n        service: web\n        path: /_fletch/tls/ask\n\nenvironments:\n", 1)
+	text += "      on_demand: true\n"
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	stateDir := filepath.Join(dir, config.LocalStateDir)
+	if err := writeMaintenanceView(stateDir, maintenanceView{
+		Environment: "production",
+		Enabled:     true,
+		Message:     "Back soon",
+		UpdatedAt:   time.Unix(10, 0),
+		Hosts:       []string{"web-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	var writes []agent.WriteFileParams
+	installDeployHooks(t, &recordingDeployDocker{events: &events}, func(host scheduler.Host) deployAgent {
+		return recordingDeployAgent{host: host.Name, events: &events, writes: &writes}
+	})
+
+	cmd := deployCmd(&options{configPath: path})
+	cmd.SetArgs([]string{"production"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	for _, write := range writes {
+		if strings.Contains(write.Path, "production.Caddyfile") {
+			last = write.Content
+		}
+	}
+	for _, needle := range []string{
+		`respond "Back soon" 503`,
+		"ask http://127.0.0.1:5455/_fletch/tls/ask",
+		"http://127.0.0.1:5455 {\n  bind 127.0.0.1\n",
+	} {
+		if !strings.Contains(last, needle) {
+			t.Fatalf("preserved maintenance Caddyfile missing %q:\n%s", needle, last)
+		}
+	}
+}
+
 func TestDeployDryRunValidatesMissingSecretsWithoutMutation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, config.DefaultConfigFile)

@@ -115,7 +115,7 @@ services:
           code: 308
 ```
 
-Ingress domains (`services.<service>.ingress.domains` and `ingress.redirects[].from`) must be bare DNS names. Ship rejects URLs with a scheme, ports, paths, queries, fragments, IP addresses, wildcards (`*`), empty DNS labels, and whitespace. A domain may appear only once across all services, proxied domains, and redirect sources; the comparison ignores case and a trailing dot (`Example.COM` and `example.com.` collide). Ship keeps and emits the spelling you configured.
+Ingress domains (`services.<service>.ingress.domains` and `ingress.redirects[].from`) must be bare DNS names. Ship rejects URLs with a scheme, ports, paths, queries, fragments, IP addresses, empty DNS labels, and whitespace. Wildcards are rejected too, except one leading `*.` label in `domains` of a service with on-demand TLS (see below); redirects never accept wildcards. A domain may appear only once across all services, proxied domains, and redirect sources; the comparison ignores case and a trailing dot (`Example.COM` and `example.com.` collide). Ship keeps and emits the spelling you configured.
 
 Redirects preserve the original URI by default, so `/pricing?ref=old` becomes `https://example.com/pricing?ref=old`. Set `preserve_uri: false` for landing-page redirects that should always go to the exact `to` URL.
 
@@ -394,6 +394,54 @@ ingress:
   caddy:
     email: ops@example.com
 ```
+
+Changing `ingress.caddy.data_volume` on an environment that already runs Caddy points it at an empty volume: every certificate is issued again, which can hit ACME rate limits. `ship doctor` warns when the running Caddy container stores certificates in a different volume than the config now names.
+
+**On-demand TLS for wildcard subdomains and customer domains.**
+
+On-demand TLS lets one service serve hosts that are not listed in `ship.yml`, such as `{site}.platform.com` subdomains or customer domains pointed at your ingress by CNAME or A record. Caddy gets the certificate at the first TLS handshake for a new host, but only after your app approves the host:
+
+```yaml
+ingress:
+  caddy:
+    email: ops@platform.com
+    on_demand_tls:
+      ask:
+        service: web
+        path: /_fletch/tls/ask
+        token_secret: SHIP_TLS_ASK_TOKEN   # optional, a Ship secret name
+
+services:
+  web:
+    ports: [8080]
+    ingress:
+      domains:
+        - platform.com
+        - "*.platform.com"
+      on_demand: true
+```
+
+Ship then generates:
+
+- a global `on_demand_tls { ask http://127.0.0.1:5455/_fletch/tls/ask }` option. Ship never emits the deprecated `interval` and `burst` options; rate limiting belongs in the ask endpoint.
+- a loopback-only site, `http://127.0.0.1:5455`, that load-balances the ask across the `ask.service` replicas. With `token_secret`, it adds an `X-Ship-Ask-Token` header read from Caddy's environment (`{env.SHIP_TLS_ASK_TOKEN}`); the token value never appears in the Caddyfile.
+- one site block for the exact domains, one for the `*.` domains with `tls { on_demand }`, and a catch-all `https://` block with `tls { on_demand }` for every other approved host.
+- `@ask path /_fletch/tls/ask /_fletch/tls/ask/*` and `respond @ask 404` in every public site block, so the ask endpoint cannot be reached from the internet.
+
+Caddy calls `GET <path>?domain=<host>`. Return 200 to allow a certificate and any other status to refuse it. Check the `X-Ship-Ask-Token` header when you set `token_secret`.
+
+Ship resolves `token_secret` from the same secret sources as scoped service secrets, so `ship secrets render ENV`, deploys, and promotions fail when it is missing, and release records carry its digest. Deploys write it to a mode 0600 env file on the ingress host, and Caddy loads it with `--env-file`. Ship replaces the Caddy container on every ingress update, so a rotated token takes effect on the next deploy. Maintenance mode reuses the env file the last deploy wrote. Maintenance pages keep the same global options, ask site, wildcard, and catch-all blocks, so issued certificates stay in use while the app is down.
+
+Ship validates on-demand TLS per environment:
+
+- `on_demand: true` needs `ask.service` and `ask.path`. Ship never emits an on-demand site that Caddy would serve without asking.
+- `ask.service` must exist in the environment and define `ports`. It must be the on-demand service, or run in the same pool with the same scale.
+- `ask.path` must start with `/` and contain no whitespace, control characters, quotes, braces, `#`, `*`, `?`, or `\`. `token_secret` must be a secret name of letters, digits, and underscores.
+- Only one service per environment may set `on_demand: true`.
+- `*.example.com` in `domains` needs `on_demand: true` on that service: exactly one leading `*.` label followed by a domain name, never bare `*`, `*.*.example.com`, `a.*.example.com`, or `*.com`.
+- On-demand TLS needs a single ingress host. With several ingress hosts, each Caddy keeps its own certificates and ACME challenges race between hosts; shared certificate storage is not supported yet, so Ship refuses the config. `ship doctor` describes each environment's on-demand setup.
+
+Environments can override any `on_demand_tls.ask` field, and `services.<name>.ingress.on_demand` accepts an explicit `false` to turn it off in one environment.
 
 `ship releases ENV` shows local release history newest-first, including current and rollback-target markers, release status, image digests, and config hashes. Current release pointers are tracked per environment, so staging deploys cannot disturb production rollback state. Use `--json` for automation or incident timelines. `ship releases diff ENV --from OLD --to NEW` compares two release records across config hash, service image digests, and secret digest names without exposing secret values; use `--json` for deployment review gates.
 
