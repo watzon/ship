@@ -115,6 +115,8 @@ services:
           code: 308
 ```
 
+Ingress domains (`services.<service>.ingress.domains` and `ingress.redirects[].from`) must be bare DNS names. Ship rejects URLs with a scheme, ports, paths, queries, fragments, IP addresses, wildcards (`*`), empty DNS labels, and whitespace. A domain may appear only once across all services, proxied domains, and redirect sources; the comparison ignores case and a trailing dot (`Example.COM` and `example.com.` collide). Ship keeps and emits the spelling you configured.
+
 Redirects preserve the original URI by default, so `/pricing?ref=old` becomes `https://example.com/pricing?ref=old`. Set `preserve_uri: false` for landing-page redirects that should always go to the exact `to` URL.
 
 Managed Caddy ingress also protects live traffic after deploy. Ship enables passive upstream failure quarantine by default, and when a service defines `health.http`, the generated reverse proxy performs active background checks with the same path so unhealthy replicas are pulled out of load balancing until they recover. Tune or disable this per service with `services.<service>.ingress.health`:
@@ -383,6 +385,14 @@ ingress:
   caddy:
     data_volume: ship-example-production-caddy-data
     config_volume: ship-example-production-caddy-config
+```
+
+Set `ingress.caddy.email` to give Caddy an ACME account email. Ship emits it in the Caddyfile's global options block (`{ email you@example.com }`) for normal ingress and maintenance pages alike; without it, no global block is written.
+
+```yaml
+ingress:
+  caddy:
+    email: ops@example.com
 ```
 
 `ship releases ENV` shows local release history newest-first, including current and rollback-target markers, release status, image digests, and config hashes. Current release pointers are tracked per environment, so staging deploys cannot disturb production rollback state. Use `--json` for automation or incident timelines. `ship releases diff ENV --from OLD --to NEW` compares two release records across config hash, service image digests, and secret digest names without exposing secret values; use `--json` for deployment review gates.

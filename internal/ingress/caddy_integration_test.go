@@ -17,16 +17,22 @@ func TestGeneratedCaddyfileValidatesWithCaddyBinary(t *testing.T) {
 	if err != nil {
 		t.Skip("caddy is not installed")
 	}
-	cfg := &config.Config{Services: map[string]config.Service{
-		"web": {
-			Ports:   []int{3000},
-			Health:  config.HealthCheck{HTTP: "/up"},
-			Ingress: &config.Ingress{Domains: []string{"example.test"}},
+	cfg := &config.Config{
+		Ingress: config.IngressConfig{Caddy: config.CaddyConfig{Email: "ops@example.test"}},
+		Services: map[string]config.Service{
+			"web": {
+				Ports:   []int{3000},
+				Health:  config.HealthCheck{HTTP: "/up"},
+				Ingress: &config.Ingress{Domains: []string{"example.test"}},
+			},
 		},
-	}}
+	}
 	file := GenerateCaddyfileFromReplicas(cfg, []Replica{
 		{Service: "web", Host: "127.0.0.1", Port: 3000},
 	})
+	if !strings.HasPrefix(file, "{\n\temail ops@example.test\n}\n\n") {
+		t.Fatalf("missing global options block:\n%s", file)
+	}
 	if strings.Contains(file, "handle /_ship/health { respond") {
 		t.Fatalf("health handler must be multiline:\n%s", file)
 	}
