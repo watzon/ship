@@ -141,8 +141,8 @@ Always prefer `--dry-run` on mutating commands until the user confirms the plan.
 | `services.<name>` | Stateless app processes placed across pools |
 | `accessories.<name>` | Stateful single-primary services (DB, Redis, …) |
 | `secrets` | Encrypted with age in `.ship/secrets/` |
-| `ingress.caddy` | Managed TLS reverse proxy; `on_demand_tls.ask` gates on-demand certificates |
-| `services.<name>.ingress` | Domains (`*.x` with `on_demand`), redirects, proxy health, `on_demand` catch-all for a service |
+| `ingress.caddy` | Managed TLS reverse proxy; `on_demand_tls.ask` gates on-demand certificates; `dns_challenge` gets DNS-01 wildcard certificates with an on-host caddy-dns build |
+| `services.<name>.ingress` | Domains (`*.x` with `on_demand` or `dns_challenge`), redirects, proxy health, `on_demand` catch-all for a service |
 
 Pick **one provider per environment**: cloud provisioner (Hetzner, AWS, …) or inventory provider (manual, terraform, pulumi, ansible, ssh_config).
 
